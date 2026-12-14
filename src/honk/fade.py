@@ -40,6 +40,7 @@ class FadeSample(Generic[T]):
     state: FadeState
     asset: T | None
     alpha: float
+    elapsed_s: float = 0.0
     finished_asset: T | None = None
 
 
@@ -111,12 +112,16 @@ class FadeStateMachine(Generic[T]):
 
         if self._hold_s > 0.0 and elapsed < self._hold_s:
             self._state = FadeState.HOLDING
-            return FadeSample(state=FadeState.HOLDING, asset=self._asset, alpha=1.0)
+            return FadeSample(
+                state=FadeState.HOLDING, asset=self._asset, alpha=1.0, elapsed_s=elapsed
+            )
 
         self._state = FadeState.FADING
         fade_elapsed = elapsed - self._hold_s
         alpha = compute_alpha(fade_elapsed, self._duration_s, self._curve)
-        return FadeSample(state=FadeState.FADING, asset=self._asset, alpha=alpha)
+        return FadeSample(
+            state=FadeState.FADING, asset=self._asset, alpha=alpha, elapsed_s=elapsed
+        )
 
     def reset(self) -> None:
         """Force transition back to IDLE."""

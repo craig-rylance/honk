@@ -53,8 +53,16 @@ def _format_list(payload: Any) -> str:
             hold_ms = item.get("hold_duration_ms", 0)
             fade_ms = item.get("fade_duration_ms", 1000)
             src = item.get("source", "?")
-            hold_part = f"hold={hold_ms}ms, " if hold_ms else ""
-            lines.append(f"{name}\t({audio}, {hold_part}fade={fade_ms}ms, {src})")
+            parts = [audio]
+            if item.get("animated"):
+                parts.append(
+                    f"animated {item.get('frame_count', '?')}f/{item.get('animation_duration_ms', 0)}ms"
+                )
+            if hold_ms:
+                parts.append(f"hold={hold_ms}ms")
+            parts.append(f"fade={fade_ms}ms")
+            parts.append(src)
+            lines.append(f"{name}\t({', '.join(parts)})")
     if errors:
         lines.append("")
         lines.append("Asset errors:")

@@ -494,21 +494,23 @@ class HonkDaemon:
 
         # Emit frame 0 (alpha=1.0) immediately and anchor subsequent ticks to t0.
         live_bg = self.video_input.latest_frame() if self.video_input is not None else None
+        first_frame = asset.frame_at(0.0)
         self._write_frame(
             self.compositor.compose(
-                asset.full_frame,
-                asset.delta_i16,
+                first_frame.full_frame,
+                first_frame.delta_i16,
                 1.0,
                 live_bg=live_bg,
-                fg_frame=asset.fg_frame,
-                alpha_mask_256=asset.alpha_mask_256,
+                fg_frame=first_frame.fg_frame,
+                alpha_mask_256=first_frame.alpha_mask,
             )
         )
         self._next_frame_at = now + self._frame_period
 
         logger.info(
-            "Triggered asset '%s' (hold=%dms, fade=%dms, curve=%s, audio=%s, preempted=%s)",
+            "Triggered asset '%s' (frames=%d, hold=%dms, fade=%dms, curve=%s, audio=%s, preempted=%s)",
             asset.name,
+            len(asset.frames) or 1,
             asset.hold_duration_ms,
             asset.fade_duration_ms,
             asset.fade_curve,
@@ -518,6 +520,8 @@ class HonkDaemon:
         return encode_ok(
             {
                 "asset": asset.name,
+                "animated": asset.is_animated,
+                "frame_count": len(asset.frames) or 1,
                 "hold_duration_ms": asset.hold_duration_ms,
                 "fade_duration_ms": asset.fade_duration_ms,
                 "preempted": preempted,
@@ -686,13 +690,14 @@ class HonkDaemon:
             self.audio.stop()
         live_bg = self.video_input.latest_frame() if self.video_input is not None else None
         if sample.state != FadeState.IDLE and sample.asset is not None:
+            cf = sample.asset.frame_at(sample.elapsed_s)
             frame = self.compositor.compose(
-                sample.asset.full_frame,
-                sample.asset.delta_i16,
+                cf.full_frame,
+                cf.delta_i16,
                 sample.alpha,
                 live_bg=live_bg,
-                fg_frame=sample.asset.fg_frame,
-                alpha_mask_256=sample.asset.alpha_mask_256,
+                fg_frame=cf.fg_frame,
+                alpha_mask_256=cf.alpha_mask,
             )
         else:
             frame = memoryview(live_bg) if live_bg is not None else memoryview(self.compositor.idle_frame)

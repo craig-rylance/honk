@@ -198,15 +198,18 @@ audio_cut_on_fade = true
                 frames = sink.snapshot()
                 self.assertGreaterEqual(len(frames), 28)
 
-                # Decode average red channel per frame across the fade
-                t0 = frames[0][0]
-                reds = [
+                # Decode average red channel per frame across the fade (anchor at first triggered frame)
+                raw_reds = [
                     (
-                        ts - t0,
+                        ts,
                         float(yuyv_to_rgb(np.frombuffer(raw, dtype=np.uint8), width, height)[:, :, 0].mean()),
                     )
                     for ts, raw in frames
                 ]
+                first_red_idx = next((i for i, (_, r) in enumerate(raw_reds) if r > 225.0), None)
+                self.assertIsNotNone(first_red_idx, f"Did not see 100% red trigger frame: {raw_reds[:10]}")
+                t0 = raw_reds[first_red_idx][0]
+                reds = [(ts - t0, r) for ts, r in raw_reds[first_red_idx:]]
                 # Frame 0 is 100% opacity red (~240)
                 self.assertGreater(reds[0][1], 225.0)
                 # Mid-fade around 0.5s should be ~120 (±25 for scheduling jitter)
@@ -375,6 +378,103 @@ curve = "linear"
                 self.assertIsNotNone(first_idle_dt)
                 self.assertGreaterEqual(first_idle_dt, 0.70)
                 self.assertLessEqual(first_idle_dt, 0.85)
+            finally:
+                daemon.stop()
+                thread.join(timeout=3.0)
+                self.assertFalse(thread.is_alive())
+
+    def test_animated_gif_playback_and_fade_in_daemon(self) -> None:
+        width, height, fps = 64, 36, 30
+        with tempfile.TemporaryDirectory(prefix="honk-gif-e2e-") as tmp:
+            tmp_path = Path(tmp)
+            assets_dir = tmp_path / "assets"
+            assets_dir.mkdir()
+            sock_path = str(tmp_path / "honk.sock")
+            cfg_path = tmp_path / "config.toml"
+
+            # 3-frame animated GIF: Red (150ms) -> Green (150ms) -> Blue (150ms), total 450ms
+            f_red = Image.new("RGB", (width, height), (240, 0, 0))
+            f_green = Image.new("RGB", (width, height), (0, 240, 0))
+            f_blue = Image.new("RGB", (width, height), (0, 0, 240))
+            f_red.save(
+                assets_dir / "rgb.gif",
+                format="GIF",
+                save_all=True,
+                append_images=[f_green, f_blue],
+                duration=[150, 150, 150],
+                loop=0,
+            )
+
+            cfg_path.write_text(
+                f"""
+[daemon]
+assets_dir = "{assets_dir}"
+socket_path = "{sock_path}"
+
+[video]
+device = "null"
+width = {width}
+height = {height}
+fps = {fps}
+pixel_format = "YUYV"
+
+[fade]
+hold_duration_ms = "auto"
+duration_ms = 300
+curve = "linear"
+""",
+                encoding="utf-8",
+            )
+
+            from honk.config import load_config
+
+            cfg = load_config(cfg_path, require_exists=True)
+            sink = RecordingFrameSink(width, height)
+            daemon = HonkDaemon(cfg, frame_sink=sink, audio_engine=SpyAudioEngine(), config_explicit=True)
+            thread = threading.Thread(target=daemon.run, daemon=True)
+            thread.start()
+            try:
+                deadline = time.monotonic() + 3.0
+                while not os.path.exists(sock_path) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+
+                rc_l, out_l, err_l, _ = _run_cli(sock_path, "list")
+                self.assertEqual(rc_l, 0, err_l)
+                self.assertIn("animated 3f/450ms", out_l)
+                self.assertIn("hold=450ms", out_l)
+
+                sink.clear()
+                rc, out, err, _ = _run_cli(sock_path, "rgb", "--json")
+                self.assertEqual(rc, 0, err)
+                trig_data = json.loads(out)["data"]
+                self.assertTrue(trig_data["animated"])
+                self.assertEqual(trig_data["frame_count"], 3)
+                self.assertEqual(trig_data["hold_duration_ms"], 450)
+
+                time.sleep(0.90)
+                frames = sink.snapshot()
+                rgb_means = [
+                    (
+                        ts,
+                        tuple(
+                            float(v)
+                            for v in yuyv_to_rgb(
+                                np.frombuffer(raw, dtype=np.uint8), width, height
+                            ).mean(axis=(0, 1))
+                        ),
+                    )
+                    for ts, raw in frames
+                ]
+                # Confirm we observed full-bright Red, then Green, then Blue, then faded to black!
+                saw_red = any(r > 200 and g < 30 and b < 30 for _, (r, g, b) in rgb_means)
+                saw_green = any(g > 200 and r < 30 and b < 30 for _, (r, g, b) in rgb_means)
+                saw_blue = any(b > 200 and r < 30 and g < 30 for _, (r, g, b) in rgb_means)
+                self.assertTrue(saw_red, f"Did not see red GIF frame: {rgb_means[:10]}")
+                self.assertTrue(saw_green, f"Did not see green GIF frame: {rgb_means[:20]}")
+                self.assertTrue(saw_blue, f"Did not see blue GIF frame: {rgb_means[:25]}")
+                # Final frame is idle black
+                last_r, last_g, last_b = rgb_means[-1][1]
+                self.assertLess(max(last_r, last_g, last_b), 5.0)
             finally:
                 daemon.stop()
                 thread.join(timeout=3.0)

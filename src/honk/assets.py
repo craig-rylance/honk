@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import logging
 import os
 from dataclasses import dataclass, field
@@ -9,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageSequence
 
 from honk.config import (
     ASSET_NAME_RE,
@@ -18,12 +19,17 @@ from honk.config import (
     HonkConfig,
     validate_asset_name,
 )
-from honk.video import encode_alpha_mask_256, encode_rgb_frame
+from honk.video import encode_alpha_mask_u8, encode_rgb_frame
 
 logger = logging.getLogger(__name__)
 
-IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
+IMAGE_EXTENSIONS = (".png", ".gif", ".jpg", ".jpeg", ".webp")
 AUDIO_EXTENSIONS = (".wav", ".flac", ".ogg", ".mp3")
+
+# Browser-standard GIF frame delay clamping: delays < 20 ms default to 100 ms.
+MIN_FRAME_DURATION_MS = 20
+DEFAULT_FRAME_DURATION_MS = 100
+MAX_ANIMATION_FRAMES = 300
 
 
 class AssetError(RuntimeError):
@@ -31,26 +37,65 @@ class AssetError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class CachedFrame:
+    full_frame: np.ndarray | None  # pre-composited over static idle (set for static/frame 0)
+    delta_i16: np.ndarray | None  # pre-computed delta for static fast path (None for animated)
+    fg_frame: np.ndarray  # straight foreground RGB encoded in output format
+    alpha_mask: np.ndarray | None  # compact uint8 alpha mask (None if fully opaque)
+    duration_s: float = 0.0
+
+
+@dataclass(frozen=True)
 class CachedAsset:
     name: str
     image_path: Path
     audio_path: Path | None
-    full_frame: np.ndarray  # contiguous uint8 frame at alpha=1.0 over static idle
-    delta_i16: np.ndarray  # int16 (full_frame - idle_frame) for fast static linear blend
-    fg_frame: np.ndarray  # straight foreground RGB encoded in output format for live bg blend
-    alpha_mask_256: np.ndarray | None  # per-pixel alpha in [0, 256] (None if fully opaque)
+    full_frame: np.ndarray  # frame 0 at alpha=1.0 over static idle
+    delta_i16: np.ndarray | None  # frame 0 static delta (None for animated assets)
+    fg_frame: np.ndarray  # frame 0 straight foreground RGB encoded in output format
+    alpha_mask_256: np.ndarray | None  # frame 0 compact uint8 alpha mask (None if opaque)
     hold_duration_ms: int
     fade_duration_ms: int
     fade_curve: str
     volume: float
     audio_cut_on_fade: bool
     source: str  # "config" or "convention"
+    frames: tuple[CachedFrame, ...] = ()
+    frame_ends_s: tuple[float, ...] = ()
+    animation_duration_s: float = 0.0
+    loop_count: int = 0  # 0 = infinite loop while visible; N > 0 = N total plays
+
+    @property
+    def is_animated(self) -> bool:
+        return len(self.frames) > 1
+
+    def frame_at(self, elapsed_s: float) -> CachedFrame:
+        """Return the pre-cached frame to render at `elapsed_s` seconds after trigger."""
+        if not self.frames:
+            return CachedFrame(
+                full_frame=self.full_frame,
+                delta_i16=self.delta_i16,
+                fg_frame=self.fg_frame,
+                alpha_mask=self.alpha_mask_256,
+            )
+        if len(self.frames) == 1 or self.animation_duration_s <= 0.0 or elapsed_s <= 0.0:
+            return self.frames[0]
+        if self.loop_count > 0 and elapsed_s >= self.animation_duration_s * self.loop_count:
+            return self.frames[-1]
+        t = elapsed_s % self.animation_duration_s
+        idx = bisect.bisect_right(self.frame_ends_s, t)
+        if idx >= len(self.frames):
+            idx = len(self.frames) - 1
+        return self.frames[idx]
 
     def to_metadata(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "image": str(self.image_path),
             "audio": str(self.audio_path) if self.audio_path else None,
+            "animated": self.is_animated,
+            "frame_count": len(self.frames) or 1,
+            "animation_duration_ms": int(round(self.animation_duration_s * 1000.0)),
             "hold_duration_ms": self.hold_duration_ms,
             "fade_duration_ms": self.fade_duration_ms,
             "fade_curve": self.fade_curve,
@@ -81,14 +126,7 @@ def _resolve_asset_path(raw: str, assets_dir: Path) -> Path:
     return expanded
 
 
-def _load_fitted_rgba(path: Path, width: int, height: int, fit_mode: str) -> Image.Image:
-    try:
-        with Image.open(path) as img:
-            transposed = ImageOps.exif_transpose(img)
-            rgba = transposed.convert("RGBA")
-    except Exception as exc:
-        raise AssetError(f"Failed to load image {path}: {exc}") from exc
-
+def _fit_rgba_image(rgba: Image.Image, width: int, height: int, fit_mode: str) -> Image.Image:
     resample = Image.Resampling.LANCZOS
     if fit_mode == "stretch":
         return rgba.resize((width, height), resample=resample)
@@ -104,7 +142,103 @@ def _load_fitted_rgba(path: Path, width: int, height: int, fit_mode: str) -> Ima
     raise AssetError(f"Unsupported fit_mode: {fit_mode!r}")
 
 
-def _composite_rgba_over_rgb(fg_rgba: Image.Image, bg_rgb: np.ndarray) -> np.ndarray:
+def _load_fitted_rgba(path: Path, width: int, height: int, fit_mode: str) -> Image.Image:
+    try:
+        with Image.open(path) as img:
+            transposed = ImageOps.exif_transpose(img)
+            rgba = transposed.convert("RGBA")
+    except Exception as exc:
+        raise AssetError(f"Failed to load image {path}: {exc}") from exc
+    return _fit_rgba_image(rgba, width, height, fit_mode)
+
+
+def _normalize_frame_duration_s(raw_ms: Any) -> float:
+    try:
+        ms = float(raw_ms)
+    except (TypeError, ValueError):
+        ms = float(DEFAULT_FRAME_DURATION_MS)
+    if ms < MIN_FRAME_DURATION_MS:
+        ms = float(DEFAULT_FRAME_DURATION_MS)
+    return ms / 1000.0
+
+
+def _load_fitted_frames_rgba(
+    path: Path,
+    width: int,
+    height: int,
+    fit_mode: str,
+    *,
+    max_frames: int = MAX_ANIMATION_FRAMES,
+) -> tuple[list[tuple[np.ndarray, float]], int]:
+    """Load all frames of a static or animated image as fitted RGBA arrays + durations.
+
+    Returns ([(rgba_array, duration_s), ...], loop_count).
+    """
+    try:
+        with Image.open(path) as img:
+            n_frames = int(getattr(img, "n_frames", 1))
+            is_anim = bool(getattr(img, "is_animated", False)) and n_frames > 1
+            if not is_anim:
+                transposed = ImageOps.exif_transpose(img)
+                fitted = _fit_rgba_image(transposed.convert("RGBA"), width, height, fit_mode)
+                return [(np.asarray(fitted, dtype=np.uint8), 0.0)], 0
+
+            raw_loop = img.info.get("loop")
+            if raw_loop is None:
+                # GIFs without a Netscape loop extension play once.
+                loop_count = 1
+            else:
+                try:
+                    loop_count = max(0, int(raw_loop))
+                except (TypeError, ValueError):
+                    loop_count = 0
+
+            # Uniformly subsample extremely long animations so memory stays bounded while
+            # preserving total playback duration.
+            keep_indices: set[int] | None = None
+            if n_frames > max_frames:
+                logger.warning(
+                    "Animated image %s has %d frames; subsampling to %d frames to bound memory",
+                    path.name,
+                    n_frames,
+                    max_frames,
+                )
+                keep_indices = {
+                    min(n_frames - 1, int(round(i * (n_frames - 1) / (max_frames - 1))))
+                    for i in range(max_frames)
+                }
+
+            decoded: list[tuple[np.ndarray, float]] = []
+            pending_dur = 0.0
+            for idx, frame in enumerate(ImageSequence.Iterator(img)):
+                dur_s = _normalize_frame_duration_s(frame.info.get("duration"))
+                if keep_indices is not None and idx not in keep_indices:
+                    pending_dur += dur_s
+                    continue
+                fitted = _fit_rgba_image(frame.convert("RGBA"), width, height, fit_mode)
+                arr = np.asarray(fitted, dtype=np.uint8)
+                total_dur = dur_s + pending_dur
+                pending_dur = 0.0
+                if decoded and np.array_equal(decoded[-1][0], arr):
+                    prev_arr, prev_dur = decoded[-1]
+                    decoded[-1] = (prev_arr, prev_dur + total_dur)
+                else:
+                    decoded.append((arr, total_dur))
+
+            if pending_dur > 0.0 and decoded:
+                prev_arr, prev_dur = decoded[-1]
+                decoded[-1] = (prev_arr, prev_dur + pending_dur)
+
+            if not decoded:
+                raise AssetError(f"Animated image {path} produced zero frames")
+            return decoded, loop_count
+    except AssetError:
+        raise
+    except Exception as exc:
+        raise AssetError(f"Failed to load image {path}: {exc}") from exc
+
+
+def _composite_rgba_over_rgb(fg_rgba: Image.Image | np.ndarray, bg_rgb: np.ndarray) -> np.ndarray:
     fg = np.asarray(fg_rgba, dtype=np.uint8)
     alpha = fg[:, :, 3:4].astype(np.uint16)
     if np.all(alpha == 255):
@@ -245,38 +379,75 @@ def load_asset_cache(config: HonkConfig) -> AssetCache:
 
         fit_mode = spec.fit_mode or config.video.fit_mode
         try:
-            rgba = _load_fitted_rgba(
+            rgba_frames, loop_count = _load_fitted_frames_rgba(
                 image_path, config.video.width, config.video.height, fit_mode
             )
-            rgba_arr = np.asarray(rgba, dtype=np.uint8)
-            full_rgb = _composite_rgba_over_rgb(rgba, idle_rgb)
-            full_frame = encode_rgb_frame(full_rgb, config.video.pixel_format)
-            alpha_mask_256 = encode_alpha_mask_256(rgba_arr[:, :, 3], config.video.pixel_format)
-            if alpha_mask_256 is None:
-                fg_frame = full_frame
-            else:
-                fg_frame = encode_rgb_frame(
-                    np.ascontiguousarray(rgba_arr[:, :, :3]), config.video.pixel_format
+            is_animated = len(rgba_frames) > 1
+            compiled_frames: list[CachedFrame] = []
+            frame_ends: list[float] = []
+            cumulative_s = 0.0
+
+            for idx, (rgba_arr, dur_s) in enumerate(rgba_frames):
+                alpha_mask = encode_alpha_mask_u8(rgba_arr[:, :, 3], config.video.pixel_format)
+                if not is_animated or idx == 0:
+                    full_rgb = _composite_rgba_over_rgb(rgba_arr, idle_rgb)
+                    full_frame = encode_rgb_frame(full_rgb, config.video.pixel_format)
+                else:
+                    full_frame = None
+
+                if alpha_mask is None and full_frame is not None:
+                    fg_frame = full_frame
+                else:
+                    fg_frame = encode_rgb_frame(
+                        np.ascontiguousarray(rgba_arr[:, :, :3]), config.video.pixel_format
+                    )
+
+                delta_i16 = (
+                    np.ascontiguousarray(full_frame.astype(np.int16) - idle_i16)
+                    if (not is_animated and full_frame is not None)
+                    else None
                 )
+                compiled_frames.append(
+                    CachedFrame(
+                        full_frame=full_frame,
+                        delta_i16=delta_i16,
+                        fg_frame=fg_frame,
+                        alpha_mask=alpha_mask,
+                        duration_s=dur_s,
+                    )
+                )
+                if is_animated:
+                    cumulative_s += dur_s
+                    frame_ends.append(cumulative_s)
         except AssetError as exc:
             logger.error("Failed to pre-cache asset '%s': %s", spec.name, exc)
             errors[spec.name] = str(exc)
             return
 
-        delta_i16 = np.ascontiguousarray(full_frame.astype(np.int16) - idle_i16)
+        anim_duration_s = cumulative_s if is_animated else 0.0
+        raw_hold = (
+            spec.hold_duration_ms
+            if spec.hold_duration_ms is not None
+            else config.fade.hold_duration_ms
+        )
+        if raw_hold == "auto":
+            resolved_hold_ms = (
+                min(60000, int(round(anim_duration_s * 1000.0))) if is_animated else 0
+            )
+        else:
+            resolved_hold_ms = int(raw_hold)
+
+        first = compiled_frames[0]
+        assert first.full_frame is not None
         assets[spec.name] = CachedAsset(
             name=spec.name,
             image_path=image_path,
             audio_path=audio_path,
-            full_frame=full_frame,
-            delta_i16=delta_i16,
-            fg_frame=fg_frame,
-            alpha_mask_256=alpha_mask_256,
-            hold_duration_ms=(
-                spec.hold_duration_ms
-                if spec.hold_duration_ms is not None
-                else config.fade.hold_duration_ms
-            ),
+            full_frame=first.full_frame,
+            delta_i16=first.delta_i16,
+            fg_frame=first.fg_frame,
+            alpha_mask_256=first.alpha_mask,
+            hold_duration_ms=resolved_hold_ms,
             fade_duration_ms=(
                 spec.fade_duration_ms
                 if spec.fade_duration_ms is not None
@@ -292,6 +463,10 @@ def load_asset_cache(config: HonkConfig) -> AssetCache:
                 else config.fade.audio_cut_on_fade
             ),
             source=source,
+            frames=tuple(compiled_frames),
+            frame_ends_s=tuple(frame_ends),
+            animation_duration_s=anim_duration_s,
+            loop_count=loop_count if is_animated else 0,
         )
 
     for spec in config.assets.values():

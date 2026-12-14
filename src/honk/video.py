@@ -137,8 +137,8 @@ def encode_rgb_frame(rgb: np.ndarray, pixel_format: str) -> np.ndarray:
     raise ValueError(f"Unsupported pixel format: {pixel_format!r}")
 
 
-def encode_alpha_mask_256(alpha_u8: np.ndarray, pixel_format: str) -> np.ndarray | None:
-    """Expand an (H, W) uint8 alpha channel to [0, 256] matching the encoded frame shape.
+def encode_alpha_mask_u8(alpha_u8: np.ndarray, pixel_format: str) -> np.ndarray | None:
+    """Expand an (H, W) uint8 alpha channel to compact uint8 matching the encoded frame shape.
 
     Returns None when the entire image is opaque (fast path).
     """
@@ -146,23 +146,33 @@ def encode_alpha_mask_256(alpha_u8: np.ndarray, pixel_format: str) -> np.ndarray
         raise ValueError(f"Expected (H, W) alpha array, got shape {alpha_u8.shape}")
     if np.all(alpha_u8 == 255):
         return None
-    a = alpha_u8.astype(np.int32)
-    a256 = a + (a >> 7)  # exact mapping: 0 -> 0, 255 -> 256
     fmt = pixel_format.upper()
     if fmt == "RGB24":
-        return np.ascontiguousarray(a256[:, :, None])
+        return np.ascontiguousarray(alpha_u8[:, :, None], dtype=np.uint8)
     if fmt == "YUYV":
         height, width = alpha_u8.shape
-        out = np.empty((height, width * 2), dtype=np.int32)
-        a_even = a256[:, 0::2]
-        a_odd = a256[:, 1::2]
-        a_pair = (a_even + a_odd + 1) >> 1
+        out = np.empty((height, width * 2), dtype=np.uint8)
+        a_even = alpha_u8[:, 0::2]
+        a_odd = alpha_u8[:, 1::2]
+        a_pair = ((a_even.astype(np.uint16) + a_odd.astype(np.uint16) + 1) >> 1).astype(np.uint8)
         out[:, 0::4] = a_even
         out[:, 1::4] = a_pair
         out[:, 2::4] = a_odd
         out[:, 3::4] = a_pair
         return out
     raise ValueError(f"Unsupported pixel format: {pixel_format!r}")
+
+
+def encode_alpha_mask_256(alpha_u8: np.ndarray, pixel_format: str) -> np.ndarray | None:
+    """Expand an (H, W) uint8 alpha channel to [0, 256] int32 matching the encoded frame shape.
+
+    Returns None when the entire image is opaque (fast path).
+    """
+    mask_u8 = encode_alpha_mask_u8(alpha_u8, pixel_format)
+    if mask_u8 is None:
+        return None
+    a = mask_u8.astype(np.int32)
+    return a + (a >> 7)
 
 
 class FrameCompositor:
@@ -175,6 +185,7 @@ class FrameCompositor:
         self._bg_i32 = np.empty_like(self._idle_i32)
         self._fg_i32 = np.empty_like(self._idle_i32)
         self._weight_i32 = np.empty_like(self._idle_i32)
+        self._shift_i32 = np.empty_like(self._idle_i32)
         self._out_u8 = np.empty_like(self._idle_u8)
 
     @property
@@ -189,7 +200,47 @@ class FrameCompositor:
             self._bg_i32 = np.empty_like(self._idle_i32)
             self._fg_i32 = np.empty_like(self._idle_i32)
             self._weight_i32 = np.empty_like(self._idle_i32)
+            self._shift_i32 = np.empty_like(self._idle_i32)
             self._out_u8 = np.empty_like(self._idle_u8)
+
+    def _blend_over(
+        self,
+        bg_u8: np.ndarray,
+        bg_i32: np.ndarray,
+        fg: np.ndarray,
+        alpha_mask: np.ndarray | None,
+        weight: int,
+    ) -> memoryview:
+        if alpha_mask is None:
+            if weight >= 256:
+                return memoryview(fg)
+            np.copyto(self._fg_i32, fg, casting="unsafe")
+            np.subtract(self._fg_i32, bg_i32, out=self._scratch_i32)
+            self._scratch_i32 *= weight
+            self._scratch_i32 += 128
+            self._scratch_i32 >>= 8
+            self._scratch_i32 += bg_i32
+            np.clip(self._scratch_i32, 0, 255, out=self._scratch_i32)
+            np.copyto(self._out_u8, self._scratch_i32, casting="unsafe")
+            return memoryview(self._out_u8)
+
+        # Per-pixel alpha (transparent PNG/GIF or letterboxed image over static or live background)
+        np.copyto(self._fg_i32, fg, casting="unsafe")
+        np.subtract(self._fg_i32, bg_i32, out=self._scratch_i32)
+        if alpha_mask.dtype == np.uint8:
+            np.copyto(self._weight_i32, alpha_mask, casting="unsafe")
+            np.right_shift(self._weight_i32, 7, out=self._shift_i32)
+            self._weight_i32 += self._shift_i32
+            self._weight_i32 *= min(weight, 256)
+        else:
+            np.multiply(alpha_mask, min(weight, 256), out=self._weight_i32)
+        self._scratch_i32 *= self._weight_i32
+        self._scratch_i32 += 32768
+        self._scratch_i32 >>= 16
+        self._scratch_i32 += bg_i32
+        np.clip(self._scratch_i32, 0, 255, out=self._scratch_i32)
+        np.copyto(self._out_u8, self._scratch_i32, casting="unsafe")
+        return memoryview(self._out_u8)
 
     def compose(
         self,
@@ -208,46 +259,29 @@ class FrameCompositor:
             fg = fg_frame if fg_frame is not None else full_frame
             if fg is None or weight <= 0:
                 return memoryview(live_bg)
-            if alpha_mask_256 is None:
-                if weight >= 256:
-                    return memoryview(fg)
-                np.copyto(self._bg_i32, live_bg, casting="unsafe")
-                np.copyto(self._fg_i32, fg, casting="unsafe")
-                np.subtract(self._fg_i32, self._bg_i32, out=self._scratch_i32)
-                self._scratch_i32 *= weight
-                self._scratch_i32 += 128
-                self._scratch_i32 >>= 8
-                self._scratch_i32 += self._bg_i32
-                np.clip(self._scratch_i32, 0, 255, out=self._scratch_i32)
-                np.copyto(self._out_u8, self._scratch_i32, casting="unsafe")
-                return memoryview(self._out_u8)
-
-            # Per-pixel alpha (e.g. transparent PNG badge or letterboxed image over live webcam)
             np.copyto(self._bg_i32, live_bg, casting="unsafe")
-            np.copyto(self._fg_i32, fg, casting="unsafe")
-            np.subtract(self._fg_i32, self._bg_i32, out=self._scratch_i32)
-            np.multiply(alpha_mask_256, min(weight, 256), out=self._weight_i32)
-            self._scratch_i32 *= self._weight_i32
-            self._scratch_i32 += 32768
-            self._scratch_i32 >>= 16
-            self._scratch_i32 += self._bg_i32
+            return self._blend_over(live_bg, self._bg_i32, fg, alpha_mask_256, weight)
+
+        if weight <= 0:
+            return memoryview(self._idle_u8)
+
+        # Static idle background fast path when delta_i16 is precomputed
+        if full_frame is not None and delta_i16 is not None:
+            if weight >= 256:
+                return memoryview(full_frame)
+            np.multiply(delta_i16, weight, out=self._scratch_i32)
+            self._scratch_i32 += 128
+            self._scratch_i32 >>= 8
+            self._scratch_i32 += self._idle_i32
             np.clip(self._scratch_i32, 0, 255, out=self._scratch_i32)
             np.copyto(self._out_u8, self._scratch_i32, casting="unsafe")
             return memoryview(self._out_u8)
 
-        # Static idle background fast path
-        if full_frame is None or delta_i16 is None or weight <= 0:
+        # Compact animated-frame path over static idle background (no delta_i16 stored)
+        fg = fg_frame if fg_frame is not None else full_frame
+        if fg is None:
             return memoryview(self._idle_u8)
-        if weight >= 256:
-            return memoryview(full_frame)
-
-        np.multiply(delta_i16, weight, out=self._scratch_i32)
-        self._scratch_i32 += 128
-        self._scratch_i32 >>= 8
-        self._scratch_i32 += self._idle_i32
-        np.clip(self._scratch_i32, 0, 255, out=self._scratch_i32)
-        np.copyto(self._out_u8, self._scratch_i32, casting="unsafe")
-        return memoryview(self._out_u8)
+        return self._blend_over(self._idle_u8, self._idle_i32, fg, alpha_mask_256, weight)
 
 
 class VideoInputSource(Protocol):

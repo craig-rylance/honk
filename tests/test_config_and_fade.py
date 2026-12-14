@@ -122,7 +122,11 @@ fit_mode = "stretch"
         with self.assertRaises(ConfigError):
             parse_config_dict({"fade": {"hold_duration_ms": -10}})
         with self.assertRaises(ConfigError):
+            parse_config_dict({"fade": {"hold_duration_ms": "forever"}})
+        with self.assertRaises(ConfigError):
             parse_config_dict({"assets": {"a": {"image": "a.png", "hold_duration_ms": -1}}})
+        auto_cfg = parse_config_dict({"fade": {"hold_duration_ms": "auto"}})
+        self.assertEqual(auto_cfg.fade.hold_duration_ms, "auto")
 
 
 class TestFadeStateMachine(unittest.TestCase):

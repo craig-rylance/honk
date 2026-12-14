@@ -216,12 +216,14 @@ Drop matching image and audio files into `~/.local/share/honk/assets/`:
 ~/.local/share/honk/assets/
 ├── demo.png
 ├── demo.wav
-├── airhorn.webp
-├── airhorn.mp3
+├── party.gif
+├── party.mp3
 └── reaction.jpg   # visual-only assets work too
 ```
 
-- Supported image extensions (priority order): `.png`, `.jpg`, `.jpeg`, `.webp` (PNG/WebP alpha transparency is composited cleanly over the idle background; EXIF orientation is respected).
+- Supported image extensions (priority order): `.png`, `.gif`, `.jpg`, `.jpeg`, `.webp`.
+  - **Animated `.gif` and animated `.webp`:** All frames, per-frame timings, disposal modes, transparency, and loop counts are pre-decoded and animate smoothly at 30 fps over your live webcam or idle background—including during the fade-out. Set `hold_duration_ms = "auto"` (globally or per asset) to automatically hold an animated GIF for one full loop before fading out, or set an explicit millisecond value (e.g. `hold_duration_ms = 2000`).
+  - PNG/GIF/WebP alpha transparency is composited cleanly over your live webcam or idle background; EXIF orientation is respected for static images.
 - Supported native audio extensions: `.wav`, `.flac`, `.ogg`, `.mp3` (plus `.opus`, `.aiff`; other formats like `.m4a`/`.aac` automatically decode via `ffmpeg` when installed).
 
 #### Explicit Mapping & Per-Asset Overrides (`config.toml`)
@@ -253,7 +255,7 @@ default_volume = 1.0
 preempt = true
 
 [fade]
-hold_duration_ms = 0        # time at 100% opacity before fading out (ms)
+hold_duration_ms = 0        # time at 100% opacity before fading out (ms, or "auto" = 1 GIF loop)
 duration_ms = 1000          # fade-out duration (ms)
 curve = "linear"            # "linear", "ease-out", or "ease-in-out"
 audio_cut_on_fade = false
@@ -261,7 +263,7 @@ audio_cut_on_fade = false
 [assets.image1]
 image = "image1.png"
 audio = "image1.wav"
-hold_duration_ms = 500      # optional per-asset hold time before fade (ms)
+hold_duration_ms = 500      # optional per-asset hold time before fade (ms or "auto")
 fade_duration_ms = 1000
 fade_curve = "linear"
 volume = 1.0

@@ -98,7 +98,7 @@ class AudioConfig:
 
 @dataclass(frozen=True)
 class FadeConfig:
-    hold_duration_ms: int = 0
+    hold_duration_ms: int | str = 0
     duration_ms: int = 1000
     curve: str = "linear"
     audio_cut_on_fade: bool = False
@@ -116,7 +116,7 @@ class AssetSpec:
     name: str
     image: str | None = None
     audio: str | None = None
-    hold_duration_ms: int | None = None
+    hold_duration_ms: int | str | None = None
     fade_duration_ms: int | None = None
     fade_curve: str | None = None
     volume: float | None = None
@@ -182,6 +182,15 @@ def _expect_choice(value: Any, name: str, choices: tuple[str, ...], upper: bool 
     if normalized not in choices:
         raise ConfigError(f"{name} must be one of {', '.join(choices)}; got {value!r}")
     return normalized
+
+
+def _expect_hold_duration(value: Any, name: str) -> int | str:
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized == "auto":
+            return "auto"
+        raise ConfigError(f"{name} must be an integer (0..60000) or 'auto', got {value!r}")
+    return _expect_int(value, name, minimum=0, maximum=60000)
 
 
 def parse_config_dict(data: dict[str, Any], config_path: Path | None = None) -> HonkConfig:
@@ -344,8 +353,8 @@ def parse_config_dict(data: dict[str, Any], config_path: Path | None = None) -> 
     if not isinstance(raw_fade, dict):
         raise ConfigError("[fade] must be a table")
     fade_cfg = FadeConfig(
-        hold_duration_ms=_expect_int(
-            raw_fade.get("hold_duration_ms", 0), "fade.hold_duration_ms", minimum=0, maximum=60000
+        hold_duration_ms=_expect_hold_duration(
+            raw_fade.get("hold_duration_ms", 0), "fade.hold_duration_ms"
         ),
         duration_ms=_expect_int(
             raw_fade.get("duration_ms", 1000), "fade.duration_ms", minimum=0, maximum=60000
@@ -379,9 +388,7 @@ def parse_config_dict(data: dict[str, Any], config_path: Path | None = None) -> 
             image=_expect_str(img, f"assets.{asset_name}.image") if img is not None else None,
             audio=_expect_str(aud, f"assets.{asset_name}.audio") if aud is not None else None,
             hold_duration_ms=(
-                _expect_int(
-                    hold_ms, f"assets.{asset_name}.hold_duration_ms", minimum=0, maximum=60000
-                )
+                _expect_hold_duration(hold_ms, f"assets.{asset_name}.hold_duration_ms")
                 if hold_ms is not None
                 else None
             ),

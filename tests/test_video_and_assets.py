@@ -193,6 +193,132 @@ class TestAssetCache(unittest.TestCase):
             margin = cache.assets["conv1"].full_frame[18, 0]
             np.testing.assert_array_equal(margin, np.array([10, 20, 30], dtype=np.uint8))
 
+    def test_animated_gif_and_webp_discovery_timing_looping_and_auto_hold(self) -> None:
+        from PIL import ImageDraw
+
+        with tempfile.TemporaryDirectory() as tmp:
+            assets_dir = Path(tmp) / "assets"
+            assets_dir.mkdir()
+
+            # 1. Transparent 3-frame animated GIF (loop=0 infinite, disposal=2)
+            gif_frames = []
+            for color in ((240, 0, 0, 255), (0, 240, 0, 255), (0, 0, 240, 255)):
+                im = Image.new("RGBA", (64, 36), (0, 0, 0, 0))
+                ImageDraw.Draw(im).rectangle([16, 8, 48, 28], fill=color)
+                gif_frames.append(im)
+            gif_frames[0].save(
+                assets_dir / "party.gif",
+                format="GIF",
+                save_all=True,
+                append_images=gif_frames[1:],
+                duration=[100, 150, 50],  # total = 300 ms
+                loop=0,
+                disposal=2,
+            )
+            (assets_dir / "party.wav").write_bytes(b"RIFF")
+
+            # 2. Finite play-once GIF (no loop key) + 0ms delay clamping (0ms -> 100ms)
+            once_frames = [
+                Image.new("RGB", (64, 36), (220, 20, 20)),
+                Image.new("RGB", (64, 36), (20, 20, 220)),
+            ]
+            once_frames[0].save(
+                assets_dir / "once.gif",
+                format="GIF",
+                save_all=True,
+                append_images=once_frames[1:],
+                duration=[0, 100],  # 0ms clamps to 100ms -> total = 200 ms
+            )
+
+            # 3. Animated WebP
+            gif_frames[0].save(
+                assets_dir / "spin.webp",
+                format="WEBP",
+                save_all=True,
+                append_images=gif_frames[1:2],
+                duration=120,
+                loop=0,
+            )
+
+            # 4. Static image to verify hold_duration_ms="auto" resolves to 0 for static assets
+            Image.new("RGB", (64, 36), (100, 100, 100)).save(assets_dir / "still.png")
+
+            cfg = parse_config_dict(
+                {
+                    "daemon": {"assets_dir": str(assets_dir)},
+                    "video": {"width": 64, "height": 36, "pixel_format": "RGB24"},
+                    "fade": {"hold_duration_ms": "auto", "duration_ms": 400},
+                }
+            )
+            cache = load_asset_cache(cfg)
+
+            self.assertEqual(cache.errors, {})
+            self.assertIn("party", cache.assets)
+            self.assertIn("once", cache.assets)
+            self.assertIn("spin", cache.assets)
+            self.assertIn("still", cache.assets)
+
+            party = cache.assets["party"]
+            self.assertTrue(party.is_animated)
+            self.assertEqual(len(party.frames), 3)
+            self.assertAlmostEqual(party.animation_duration_s, 0.30, places=3)
+            self.assertEqual(party.hold_duration_ms, 300)  # resolved from "auto"
+            self.assertEqual(party.audio_path.name, "party.wav")
+
+            # Verify frame timing + infinite wraparound
+            self.assertGreater(int(party.frame_at(0.00).fg_frame[18, 32, 0]), 200)  # frame 0 red
+            self.assertGreater(int(party.frame_at(0.12).fg_frame[18, 32, 1]), 200)  # frame 1 green
+            self.assertGreater(int(party.frame_at(0.27).fg_frame[18, 32, 2]), 200)  # frame 2 blue
+            self.assertGreater(int(party.frame_at(0.32).fg_frame[18, 32, 0]), 200)  # looped back to red!
+
+            # Verify transparent GIF border composites over live background via compact uint8 mask
+            comp = FrameCompositor(cache.idle_frame)
+            live_bg = np.full((36, 64, 3), (30, 80, 180), dtype=np.uint8)
+            f1 = party.frame_at(0.12)
+            self.assertIsNotNone(f1.alpha_mask)
+            self.assertEqual(f1.alpha_mask.dtype, np.uint8)
+            out_live = np.frombuffer(
+                comp.compose(
+                    f1.full_frame,
+                    f1.delta_i16,
+                    1.0,
+                    live_bg=live_bg,
+                    fg_frame=f1.fg_frame,
+                    alpha_mask_256=f1.alpha_mask,
+                ),
+                dtype=np.uint8,
+            ).reshape(36, 64, 3)
+            self.assertGreater(int(out_live[18, 32, 1]), 200)  # green center
+            np.testing.assert_array_equal(out_live[2, 2], np.array([30, 80, 180], dtype=np.uint8))
+
+            # Verify compact animated path over static idle (delta_i16 is None)
+            self.assertIsNone(f1.delta_i16)
+            out_idle_half = np.frombuffer(
+                comp.compose(
+                    f1.full_frame,
+                    f1.delta_i16,
+                    0.5,
+                    fg_frame=f1.fg_frame,
+                    alpha_mask_256=f1.alpha_mask,
+                ),
+                dtype=np.uint8,
+            ).reshape(36, 64, 3)
+            self.assertTrue(100 <= int(out_idle_half[18, 32, 1]) <= 140)
+            self.assertEqual(int(out_idle_half[2, 2].sum()), 0)
+
+            # Verify finite play-once GIF freezes on final frame after 1 loop + 0ms clamped to 100ms
+            once = cache.assets["once"]
+            self.assertEqual(once.loop_count, 1)
+            self.assertAlmostEqual(once.animation_duration_s, 0.20, places=3)
+            self.assertEqual(once.hold_duration_ms, 200)
+            self.assertGreater(int(once.frame_at(0.05).fg_frame[18, 32, 0]), 180)
+            self.assertGreater(int(once.frame_at(0.50).fg_frame[18, 32, 2]), 180)  # stays blue!
+
+            # Animated WebP loaded as animated; static PNG got hold_duration_ms=0 from "auto"
+            self.assertTrue(cache.assets["spin"].is_animated)
+            self.assertFalse(cache.assets["still"].is_animated)
+            self.assertEqual(cache.assets["still"].hold_duration_ms, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -67,7 +67,9 @@ preempt = true
 allow_ffmpeg_fallback = true
 
 [fade]
-# How long to hold the image at 100% opacity before fading out (in milliseconds; 0 = fade immediately)
+# How long to hold the image at 100% opacity before fading out:
+#   - integer in milliseconds (0..60000; 0 = fade immediately)
+#   - "auto" = play one full loop of an animated GIF/WebP before fading (0 ms for static images)
 hold_duration_ms = 0
 # Default fade duration in milliseconds (1000 ms = 1.0 second)
 duration_ms = 1000
@@ -89,11 +91,11 @@ audio_cut_on_fade = false
 # audio_cut_on_fade = false
 # fit_mode = "contain"
 #
-# [assets.alert]
-# image = "/absolute/path/to/alert.webp"
-# audio = "alert.mp3"
-# hold_duration_ms = 1000
-# fade_duration_ms = 1500
+# [assets.party]
+# image = "party.gif"
+# audio = "party.mp3"
+# hold_duration_ms = "auto"   # hold for 1 full GIF loop, then fade out
+# fade_duration_ms = 500
 # fade_curve = "ease-out"
 # volume = 0.85
 # audio_cut_on_fade = true
