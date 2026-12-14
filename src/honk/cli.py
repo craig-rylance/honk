@@ -50,9 +50,11 @@ def _format_list(payload: Any) -> str:
         for item in assets:
             name = item.get("name", "?")
             audio = "audio" if item.get("audio") else "visual-only"
+            hold_ms = item.get("hold_duration_ms", 0)
             fade_ms = item.get("fade_duration_ms", 1000)
             src = item.get("source", "?")
-            lines.append(f"{name}\t({audio}, fade={fade_ms}ms, {src})")
+            hold_part = f"hold={hold_ms}ms, " if hold_ms else ""
+            lines.append(f"{name}\t({audio}, {hold_part}fade={fade_ms}ms, {src})")
     if errors:
         lines.append("")
         lines.append("Asset errors:")

@@ -488,6 +488,7 @@ class HonkDaemon:
             now,
             duration_s=asset.fade_duration_ms / 1000.0,
             curve=asset.fade_curve,
+            hold_s=asset.hold_duration_ms / 1000.0,
         )
         self.triggers_handled += 1
 
@@ -506,8 +507,9 @@ class HonkDaemon:
         self._next_frame_at = now + self._frame_period
 
         logger.info(
-            "Triggered asset '%s' (fade=%dms, curve=%s, audio=%s, preempted=%s)",
+            "Triggered asset '%s' (hold=%dms, fade=%dms, curve=%s, audio=%s, preempted=%s)",
             asset.name,
+            asset.hold_duration_ms,
             asset.fade_duration_ms,
             asset.fade_curve,
             asset.audio_path.name if asset.audio_path else "none",
@@ -516,6 +518,7 @@ class HonkDaemon:
         return encode_ok(
             {
                 "asset": asset.name,
+                "hold_duration_ms": asset.hold_duration_ms,
                 "fade_duration_ms": asset.fade_duration_ms,
                 "preempted": preempted,
                 "audio_started": audio_started,
@@ -682,7 +685,7 @@ class HonkDaemon:
         if sample.finished_asset is not None and sample.finished_asset.audio_cut_on_fade:
             self.audio.stop()
         live_bg = self.video_input.latest_frame() if self.video_input is not None else None
-        if sample.state == FadeState.FADING and sample.asset is not None:
+        if sample.state != FadeState.IDLE and sample.asset is not None:
             frame = self.compositor.compose(
                 sample.asset.full_frame,
                 sample.asset.delta_i16,

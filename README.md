@@ -253,13 +253,15 @@ default_volume = 1.0
 preempt = true
 
 [fade]
-duration_ms = 1000
+hold_duration_ms = 0        # time at 100% opacity before fading out (ms)
+duration_ms = 1000          # fade-out duration (ms)
 curve = "linear"            # "linear", "ease-out", or "ease-in-out"
 audio_cut_on_fade = false
 
 [assets.image1]
 image = "image1.png"
 audio = "image1.wav"
+hold_duration_ms = 500      # optional per-asset hold time before fade (ms)
 fade_duration_ms = 1000
 fade_curve = "linear"
 volume = 1.0

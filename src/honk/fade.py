@@ -11,6 +11,7 @@ T = TypeVar("T")
 
 class FadeState(str, Enum):
     IDLE = "IDLE"
+    HOLDING = "HOLDING"
     FADING = "FADING"
 
 
@@ -43,12 +44,13 @@ class FadeSample(Generic[T]):
 
 
 class FadeStateMachine(Generic[T]):
-    """Tracks IDLE -> FADING -> IDLE transitions and mid-fade preemption."""
+    """Tracks IDLE -> HOLDING -> FADING -> IDLE transitions and preemption."""
 
     def __init__(self) -> None:
         self._state: FadeState = FadeState.IDLE
         self._asset: T | None = None
         self._t0: float = 0.0
+        self._hold_s: float = 0.0
         self._duration_s: float = 1.0
         self._curve: str = "linear"
 
@@ -70,16 +72,19 @@ class FadeStateMachine(Generic[T]):
         now: float,
         duration_s: float,
         curve: str = "linear",
+        *,
+        hold_s: float = 0.0,
     ) -> bool:
-        """Start or preempt a fade at monotonic timestamp `now`.
+        """Start or preempt a display+fade cycle at monotonic timestamp `now`.
 
-        Returns True if an in-progress fade was preempted.
+        Returns True if an in-progress display or fade was preempted.
         """
-        preempted = self._state == FadeState.FADING
-        self._state = FadeState.FADING
+        preempted = self._state != FadeState.IDLE
+        self._hold_s = max(0.0, hold_s)
+        self._duration_s = max(0.0, duration_s)
+        self._state = FadeState.HOLDING if self._hold_s > 0.0 else FadeState.FADING
         self._asset = asset
         self._t0 = now
-        self._duration_s = max(0.0, duration_s)
         self._curve = curve
         return preempted
 
@@ -92,9 +97,8 @@ class FadeStateMachine(Generic[T]):
         if elapsed < 0.0:
             elapsed = 0.0
 
-        if (self._duration_s <= 0.0 and elapsed > 0.0) or (
-            self._duration_s > 0.0 and elapsed >= self._duration_s
-        ):
+        total_s = self._hold_s + self._duration_s
+        if (total_s <= 0.0 and elapsed > 0.0) or (total_s > 0.0 and elapsed >= total_s):
             finished = self._asset
             self._state = FadeState.IDLE
             self._asset = None
@@ -105,7 +109,13 @@ class FadeStateMachine(Generic[T]):
                 finished_asset=finished,
             )
 
-        alpha = compute_alpha(elapsed, self._duration_s, self._curve)
+        if self._hold_s > 0.0 and elapsed < self._hold_s:
+            self._state = FadeState.HOLDING
+            return FadeSample(state=FadeState.HOLDING, asset=self._asset, alpha=1.0)
+
+        self._state = FadeState.FADING
+        fade_elapsed = elapsed - self._hold_s
+        alpha = compute_alpha(fade_elapsed, self._duration_s, self._curve)
         return FadeSample(state=FadeState.FADING, asset=self._asset, alpha=alpha)
 
     def reset(self) -> None:

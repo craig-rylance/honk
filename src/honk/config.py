@@ -98,6 +98,7 @@ class AudioConfig:
 
 @dataclass(frozen=True)
 class FadeConfig:
+    hold_duration_ms: int = 0
     duration_ms: int = 1000
     curve: str = "linear"
     audio_cut_on_fade: bool = False
@@ -115,6 +116,7 @@ class AssetSpec:
     name: str
     image: str | None = None
     audio: str | None = None
+    hold_duration_ms: int | None = None
     fade_duration_ms: int | None = None
     fade_curve: str | None = None
     volume: float | None = None
@@ -342,7 +344,12 @@ def parse_config_dict(data: dict[str, Any], config_path: Path | None = None) -> 
     if not isinstance(raw_fade, dict):
         raise ConfigError("[fade] must be a table")
     fade_cfg = FadeConfig(
-        duration_ms=_expect_int(raw_fade.get("duration_ms", 1000), "fade.duration_ms", minimum=0, maximum=60000),
+        hold_duration_ms=_expect_int(
+            raw_fade.get("hold_duration_ms", 0), "fade.hold_duration_ms", minimum=0, maximum=60000
+        ),
+        duration_ms=_expect_int(
+            raw_fade.get("duration_ms", 1000), "fade.duration_ms", minimum=0, maximum=60000
+        ),
         curve=_expect_choice(raw_fade.get("curve", "linear"), "fade.curve", VALID_FADE_CURVES),
         audio_cut_on_fade=_expect_bool(
             raw_fade.get("audio_cut_on_fade", False), "fade.audio_cut_on_fade"
@@ -360,6 +367,7 @@ def parse_config_dict(data: dict[str, Any], config_path: Path | None = None) -> 
             raise ConfigError(f"[assets.{asset_name}] must be a table")
         img = entry.get("image")
         aud = entry.get("audio")
+        hold_ms = entry.get("hold_duration_ms")
         fade_ms = entry.get("fade_duration_ms")
         fade_curve = entry.get("fade_curve")
         volume = entry.get("volume")
@@ -370,6 +378,13 @@ def parse_config_dict(data: dict[str, Any], config_path: Path | None = None) -> 
             name=asset_name,
             image=_expect_str(img, f"assets.{asset_name}.image") if img is not None else None,
             audio=_expect_str(aud, f"assets.{asset_name}.audio") if aud is not None else None,
+            hold_duration_ms=(
+                _expect_int(
+                    hold_ms, f"assets.{asset_name}.hold_duration_ms", minimum=0, maximum=60000
+                )
+                if hold_ms is not None
+                else None
+            ),
             fade_duration_ms=(
                 _expect_int(fade_ms, f"assets.{asset_name}.fade_duration_ms", minimum=0, maximum=60000)
                 if fade_ms is not None

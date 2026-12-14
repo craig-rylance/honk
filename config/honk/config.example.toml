@@ -67,6 +67,8 @@ preempt = true
 allow_ffmpeg_fallback = true
 
 [fade]
+# How long to hold the image at 100% opacity before fading out (in milliseconds; 0 = fade immediately)
+hold_duration_ms = 0
 # Default fade duration in milliseconds (1000 ms = 1.0 second)
 duration_ms = 1000
 # Fade curve: "linear", "ease-out", or "ease-in-out"
@@ -80,6 +82,7 @@ audio_cut_on_fade = false
 # [assets.image1]
 # image = "image1.png"
 # audio = "image1.wav"
+# hold_duration_ms = 500
 # fade_duration_ms = 1000
 # fade_curve = "linear"
 # volume = 1.0
@@ -89,6 +92,7 @@ audio_cut_on_fade = false
 # [assets.alert]
 # image = "/absolute/path/to/alert.webp"
 # audio = "alert.mp3"
+# hold_duration_ms = 1000
 # fade_duration_ms = 1500
 # fade_curve = "ease-out"
 # volume = 0.85

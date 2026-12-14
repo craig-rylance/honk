@@ -25,6 +25,7 @@ class TestConfig(unittest.TestCase):
             self.assertTrue(cfg.audio.monitor)
             self.assertIsNone(cfg.audio.monitor_target)
             self.assertIsNone(cfg.audio.monitor_volume)
+            self.assertEqual(cfg.fade.hold_duration_ms, 0)
             self.assertEqual(cfg.fade.duration_ms, 1000)
             self.assertEqual(cfg.fade.curve, "linear")
 
@@ -57,6 +58,7 @@ default_volume = 0.75
 preempt = false
 
 [fade]
+hold_duration_ms = 400
 duration_ms = 750
 curve = "ease-out"
 audio_cut_on_fade = true
@@ -64,6 +66,7 @@ audio_cut_on_fade = true
 [assets.boom]
 image = "boom.png"
 audio = "boom.wav"
+hold_duration_ms = 900
 fade_duration_ms = 1500
 fade_curve = "ease-in-out"
 volume = 1.25
@@ -86,6 +89,7 @@ fit_mode = "stretch"
             self.assertEqual(cfg.audio.target, "custom_sink")
             self.assertEqual(cfg.audio.default_volume, 0.75)
             self.assertFalse(cfg.audio.preempt)
+            self.assertEqual(cfg.fade.hold_duration_ms, 400)
             self.assertEqual(cfg.fade.duration_ms, 750)
             self.assertEqual(cfg.fade.curve, "ease-out")
             self.assertTrue(cfg.fade.audio_cut_on_fade)
@@ -93,6 +97,7 @@ fit_mode = "stretch"
             boom = cfg.assets["boom"]
             self.assertEqual(boom.image, "boom.png")
             self.assertEqual(boom.audio, "boom.wav")
+            self.assertEqual(boom.hold_duration_ms, 900)
             self.assertEqual(boom.fade_duration_ms, 1500)
             self.assertEqual(boom.fade_curve, "ease-in-out")
             self.assertEqual(boom.volume, 1.25)
@@ -114,6 +119,10 @@ fit_mode = "stretch"
             parse_config_dict({"audio": {"default_volume": -0.1}})
         with self.assertRaises(ConfigError):
             parse_config_dict({"audio": {"target": "honk_audio_sink", "monitor_target": "honk_audio_sink"}})
+        with self.assertRaises(ConfigError):
+            parse_config_dict({"fade": {"hold_duration_ms": -10}})
+        with self.assertRaises(ConfigError):
+            parse_config_dict({"assets": {"a": {"image": "a.png", "hold_duration_ms": -1}}})
 
 
 class TestFadeStateMachine(unittest.TestCase):
@@ -172,6 +181,42 @@ class TestFadeStateMachine(unittest.TestCase):
         done = sm.sample(5.033)
         self.assertEqual(done.state, FadeState.IDLE)
         self.assertEqual(done.finished_asset, "flash")
+
+    def test_hold_duration_before_fade_and_preemption_during_hold(self) -> None:
+        sm: FadeStateMachine[str] = FadeStateMachine()
+        self.assertFalse(sm.trigger("banner", now=10.0, duration_s=1.0, curve="linear", hold_s=0.5))
+        self.assertEqual(sm.state, FadeState.HOLDING)
+
+        # Remains at full opacity across the entire hold window.
+        for t in (10.0, 10.25, 10.49):
+            s = sm.sample(t)
+            self.assertEqual(s.state, FadeState.HOLDING)
+            self.assertEqual(s.asset, "banner")
+            self.assertAlmostEqual(s.alpha, 1.0)
+
+        # At t = 10.5s, fade starts from alpha = 1.0; at t = 11.0s, alpha = 0.5; at t = 11.5s, IDLE.
+        s_edge = sm.sample(10.5)
+        self.assertEqual(s_edge.state, FadeState.FADING)
+        self.assertAlmostEqual(s_edge.alpha, 1.0)
+
+        s_mid = sm.sample(11.0)
+        self.assertEqual(s_mid.state, FadeState.FADING)
+        self.assertAlmostEqual(s_mid.alpha, 0.5)
+
+        s_done = sm.sample(11.5)
+        self.assertEqual(s_done.state, FadeState.IDLE)
+        self.assertEqual(s_done.finished_asset, "banner")
+
+        # Preemption mid-HOLDING must report preempted=True and restart cleanly.
+        self.assertFalse(sm.trigger("first", now=20.0, duration_s=1.0, hold_s=2.0))
+        self.assertEqual(sm.sample(20.5).state, FadeState.HOLDING)
+        self.assertTrue(sm.trigger("second", now=20.5, duration_s=0.0, hold_s=0.5))
+        # Hold-only (duration_s=0): stays at 1.0 for 0.5s then cuts cleanly to IDLE.
+        self.assertEqual(sm.sample(20.99).state, FadeState.HOLDING)
+        self.assertAlmostEqual(sm.sample(20.99).alpha, 1.0)
+        cut = sm.sample(21.0)
+        self.assertEqual(cut.state, FadeState.IDLE)
+        self.assertEqual(cut.finished_asset, "second")
 
 
 if __name__ == "__main__":

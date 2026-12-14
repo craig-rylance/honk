@@ -39,6 +39,7 @@ class CachedAsset:
     delta_i16: np.ndarray  # int16 (full_frame - idle_frame) for fast static linear blend
     fg_frame: np.ndarray  # straight foreground RGB encoded in output format for live bg blend
     alpha_mask_256: np.ndarray | None  # per-pixel alpha in [0, 256] (None if fully opaque)
+    hold_duration_ms: int
     fade_duration_ms: int
     fade_curve: str
     volume: float
@@ -50,6 +51,7 @@ class CachedAsset:
             "name": self.name,
             "image": str(self.image_path),
             "audio": str(self.audio_path) if self.audio_path else None,
+            "hold_duration_ms": self.hold_duration_ms,
             "fade_duration_ms": self.fade_duration_ms,
             "fade_curve": self.fade_curve,
             "volume": self.volume,
@@ -270,6 +272,11 @@ def load_asset_cache(config: HonkConfig) -> AssetCache:
             delta_i16=delta_i16,
             fg_frame=fg_frame,
             alpha_mask_256=alpha_mask_256,
+            hold_duration_ms=(
+                spec.hold_duration_ms
+                if spec.hold_duration_ms is not None
+                else config.fade.hold_duration_ms
+            ),
             fade_duration_ms=(
                 spec.fade_duration_ms
                 if spec.fade_duration_ms is not None

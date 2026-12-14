@@ -293,6 +293,93 @@ audio_cut_on_fade = true
                 self.assertFalse(thread.is_alive())
                 self.assertFalse(os.path.exists(sock_path))
 
+    def test_hold_duration_keeps_full_opacity_before_fading(self) -> None:
+        width, height, fps = 64, 36, 30
+        with tempfile.TemporaryDirectory(prefix="honk-hold-") as tmp:
+            tmp_path = Path(tmp)
+            assets_dir = tmp_path / "assets"
+            assets_dir.mkdir()
+            sock_path = str(tmp_path / "honk.sock")
+            cfg_path = tmp_path / "config.toml"
+
+            Image.new("RGB", (width, height), (240, 0, 0)).save(assets_dir / "held.png")
+            cfg_path.write_text(
+                f"""
+[daemon]
+assets_dir = "{assets_dir}"
+socket_path = "{sock_path}"
+
+[video]
+device = "null"
+width = {width}
+height = {height}
+fps = {fps}
+pixel_format = "YUYV"
+
+[fade]
+hold_duration_ms = 350
+duration_ms = 400
+curve = "linear"
+""",
+                encoding="utf-8",
+            )
+
+            from honk.config import load_config
+
+            cfg = load_config(cfg_path, require_exists=True)
+            sink = RecordingFrameSink(width, height)
+            daemon = HonkDaemon(cfg, frame_sink=sink, audio_engine=SpyAudioEngine(), config_explicit=True)
+            thread = threading.Thread(target=daemon.run, daemon=True)
+            thread.start()
+            try:
+                deadline = time.monotonic() + 3.0
+                while not os.path.exists(sock_path) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+
+                # Verify `honk list` surfaces hold duration.
+                rc_l, out_l, err_l, _ = _run_cli(sock_path, "list")
+                self.assertEqual(rc_l, 0, err_l)
+                self.assertIn("hold=350ms", out_l)
+
+                sink.clear()
+                rc, out, err, _ = _run_cli(sock_path, "held", "--json")
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(json.loads(out)["data"]["hold_duration_ms"], 350)
+
+                time.sleep(0.90)
+                frames = sink.snapshot()
+                decoded = [
+                    (
+                        ts,
+                        float(yuyv_to_rgb(np.frombuffer(raw, dtype=np.uint8), width, height)[:, :, 0].mean()),
+                    )
+                    for ts, raw in frames
+                ]
+                # Anchor t0 at first full-red frame (in case an idle frame arrived before CLI connected).
+                first_red_idx = next(i for i, (_, r) in enumerate(decoded) if r > 220.0)
+                t0 = decoded[first_red_idx][0]
+                rel = [(ts - t0, r) for ts, r in decoded[first_red_idx:]]
+
+                # During the 350ms hold window (0.05s..0.30s), every frame stays at full opacity (>225).
+                hold_reds = [r for dt, r in rel if 0.05 <= dt <= 0.30]
+                self.assertTrue(hold_reds, f"Expected frames during hold window: {rel[:15]}")
+                self.assertTrue(all(r > 225.0 for r in hold_reds), f"Premature fade during hold: {hold_reds}")
+
+                # Mid-fade around 0.55s (0.35s hold + 0.20s half-fade) should be ~120.
+                mid_reds = [r for dt, r in rel if 0.50 <= dt <= 0.60]
+                self.assertTrue(mid_reds)
+                self.assertTrue(75.0 <= sum(mid_reds) / len(mid_reds) <= 165.0, f"mid_reds={mid_reds}")
+
+                # Returns to idle around 0.75s (0.35s hold + 0.40s fade).
+                first_idle_dt = next((dt for dt, r in rel if r < 5.0), None)
+                self.assertIsNotNone(first_idle_dt)
+                self.assertGreaterEqual(first_idle_dt, 0.70)
+                self.assertLessEqual(first_idle_dt, 0.85)
+            finally:
+                daemon.stop()
+                thread.join(timeout=3.0)
+                self.assertFalse(thread.is_alive())
+
 
 if __name__ == "__main__":
     unittest.main()
