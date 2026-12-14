@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "honk"
+version = "0.1.0"
+description = "Virtual camera & microphone trigger daemon and CLI for Ubuntu 24.04"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=1.26",
+    "Pillow>=10.0",
+]
+
+[project.scripts]
+honk = "honk.cli:main"
+honkd = "honk.daemon:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

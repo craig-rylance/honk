@@ -1,0 +1,298 @@
+"""End-to-end isolated daemon and CLI tests (fade curve, preemption, reload, <50ms latency)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from honk.config import parse_config_dict
+from honk.daemon import DaemonError, HonkDaemon
+from honk.video import yuyv_to_rgb
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SRC_DIR = REPO_ROOT / "src"
+
+
+class RecordingFrameSink:
+    """In-memory timestamped frame sink for verifying exact fade timing and pixels."""
+
+    def __init__(self, width: int, height: int) -> None:
+        self.device_label = "memory:recording"
+        self.width = width
+        self.height = height
+        self._lock = threading.Lock()
+        self.frames: list[tuple[float, bytes]] = []
+
+    def write_frame(self, frame: memoryview | bytes | bytearray) -> None:
+        raw = bytes(frame)
+        ts = time.monotonic()
+        with self._lock:
+            self.frames.append((ts, raw))
+
+    def snapshot(self) -> list[tuple[float, bytes]]:
+        with self._lock:
+            return list(self.frames)
+
+    def clear(self) -> None:
+        with self._lock:
+            self.frames.clear()
+
+    def close(self) -> None:
+        pass
+
+
+class SpyAudioEngine:
+    """Isolated audio engine stub tracking play/stop/preempt events without touching host audio."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[float, str, str | None, float | None]] = []
+        self.playing: str | None = None
+        self._lock = threading.Lock()
+
+    def update_config(self, config) -> None:
+        self.config = config
+
+    def play(self, audio_path: Path, volume: float | None = None) -> bool:
+        with self._lock:
+            if self.playing is not None:
+                self.events.append((time.monotonic(), "preempt_stop", self.playing, None))
+            self.playing = audio_path.name
+            self.events.append((time.monotonic(), "play", audio_path.name, volume))
+        return True
+
+    def stop(self) -> None:
+        with self._lock:
+            if self.playing is not None:
+                self.events.append((time.monotonic(), "stop", self.playing, None))
+                self.playing = None
+
+    def poll(self) -> None:
+        pass
+
+
+def _run_cli(socket_path: str, *args: str) -> tuple[int, str, str, float]:
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(SRC_DIR)
+    env["HONK_SOCKET"] = socket_path
+    t0 = time.perf_counter()
+    proc = subprocess.run(
+        [sys.executable, "-m", "honk.cli", *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return proc.returncode, proc.stdout, proc.stderr, elapsed_ms
+
+
+class TestDaemonAndCLI(unittest.TestCase):
+    def test_cli_does_not_import_heavy_modules(self) -> None:
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(SRC_DIR)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, honk.cli; assert 'numpy' not in sys.modules and 'PIL' not in sys.modules",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_end_to_end_fade_preemption_reload_and_latency(self) -> None:
+        width, height, fps = 64, 36, 30
+        with tempfile.TemporaryDirectory(prefix="honk-e2e-") as tmp:
+            tmp_path = Path(tmp)
+            assets_dir = tmp_path / "assets"
+            assets_dir.mkdir()
+            sock_path = str(tmp_path / "honk.sock")
+            cfg_path = tmp_path / "config.toml"
+
+            # Solid red image1 (1.0s fade, audio_cut_on_fade=false)
+            Image.new("RGB", (width, height), (240, 0, 0)).save(assets_dir / "image1.png")
+            (assets_dir / "image1.wav").write_bytes(b"fake-wav-1")
+
+            # Solid blue image2 (0.6s fade, audio_cut_on_fade=true)
+            Image.new("RGB", (width, height), (0, 0, 240)).save(assets_dir / "image2.png")
+            (assets_dir / "image2.wav").write_bytes(b"fake-wav-2")
+
+            cfg_path.write_text(
+                f"""
+[daemon]
+assets_dir = "{assets_dir}"
+socket_path = "{sock_path}"
+
+[video]
+device = "null"
+width = {width}
+height = {height}
+fps = {fps}
+pixel_format = "YUYV"
+idle_color = "#000000"
+
+[fade]
+duration_ms = 1000
+curve = "linear"
+audio_cut_on_fade = false
+
+[assets.image2]
+image = "image2.png"
+audio = "image2.wav"
+fade_duration_ms = 600
+audio_cut_on_fade = true
+""",
+                encoding="utf-8",
+            )
+
+            from honk.config import load_config
+
+            cfg = load_config(cfg_path, require_exists=True)
+            sink = RecordingFrameSink(width, height)
+            audio = SpyAudioEngine()
+            daemon = HonkDaemon(cfg, frame_sink=sink, audio_engine=audio, config_explicit=True)
+            thread = threading.Thread(target=daemon.run, daemon=True)
+            thread.start()
+
+            try:
+                # Wait for socket readiness
+                deadline = time.monotonic() + 3.0
+                while not os.path.exists(sock_path) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(os.path.exists(sock_path))
+
+                # Duplicate daemon bind must fail cleanly while active daemon is running.
+                dup = HonkDaemon(cfg, frame_sink=RecordingFrameSink(width, height), audio_engine=SpyAudioEngine())
+                with self.assertRaises(DaemonError):
+                    dup.start()
+                dup.close()
+
+                # 1. Verify continuous idle frames (~30 fps)
+                time.sleep(0.20)
+                idle_frames = sink.snapshot()
+                self.assertGreaterEqual(len(idle_frames), 4)
+                first_rgb = yuyv_to_rgb(np.frombuffer(idle_frames[-1][1], dtype=np.uint8), width, height)
+                self.assertLess(int(first_rgb.mean()), 3)
+
+                # 2. Trigger image1 and verify CLI completes well under 50 ms
+                sink.clear()
+                rc, out, err, cli_ms = _run_cli(sock_path, "image1")
+                self.assertEqual(rc, 0, err)
+                self.assertLess(cli_ms, 50.0, f"CLI took {cli_ms:.1f} ms (limit: 50 ms)")
+
+                # Wait slightly beyond the 1.0s fade
+                time.sleep(1.15)
+                frames = sink.snapshot()
+                self.assertGreaterEqual(len(frames), 28)
+
+                # Decode average red channel per frame across the fade
+                t0 = frames[0][0]
+                reds = [
+                    (
+                        ts - t0,
+                        float(yuyv_to_rgb(np.frombuffer(raw, dtype=np.uint8), width, height)[:, :, 0].mean()),
+                    )
+                    for ts, raw in frames
+                ]
+                # Frame 0 is 100% opacity red (~240)
+                self.assertGreater(reds[0][1], 225.0)
+                # Mid-fade around 0.5s should be ~120 (±25 for scheduling jitter)
+                mid_vals = [r for dt, r in reds if 0.43 <= dt <= 0.57]
+                self.assertTrue(mid_vals)
+                self.assertTrue(90.0 <= sum(mid_vals) / len(mid_vals) <= 155.0, f"mid_vals={mid_vals}")
+
+                # First idle frame (red < 5) should arrive at 1.0s ± 1 frame (~33ms, allow +67ms scheduling)
+                first_idle_dt = next((dt for dt, r in reds if r < 5.0), None)
+                self.assertIsNotNone(first_idle_dt)
+                self.assertGreaterEqual(first_idle_dt, 0.96)
+                self.assertLessEqual(first_idle_dt, 1.08)
+
+                # Because image1 has audio_cut_on_fade=false, audio should NOT have been stopped on fade end.
+                self.assertEqual(audio.playing, "image1.wav")
+
+                # 3. Mid-fade preemption: trigger image1, then preempt with image2 at 0.30s
+                sink.clear()
+                audio.events.clear()
+                audio.playing = None
+                rc1, _, err1, _ = _run_cli(sock_path, "image1")
+                self.assertEqual(rc1, 0, err1)
+                time.sleep(0.30)
+                rc2, _, err2, cli_ms2 = _run_cli(sock_path, "image2")
+                self.assertEqual(rc2, 0, err2)
+                self.assertLess(cli_ms2, 50.0, f"Preempt CLI took {cli_ms2:.1f} ms")
+                time.sleep(0.75)
+
+                preempt_frames = sink.snapshot()
+                # Confirm we see red frames, then an immediate full-opacity blue frame (>220), then fade to black.
+                colors = [
+                    (
+                        float(yuyv_to_rgb(np.frombuffer(raw, dtype=np.uint8), width, height)[:, :, 0].mean()),
+                        float(yuyv_to_rgb(np.frombuffer(raw, dtype=np.uint8), width, height)[:, :, 2].mean()),
+                    )
+                    for _, raw in preempt_frames
+                ]
+                first_blue_idx = next((i for i, (r, b) in enumerate(colors) if b > 220 and r < 10), None)
+                self.assertIsNotNone(first_blue_idx, f"Did not observe 100% blue preemption frame: {colors[:20]}")
+                self.assertGreater(first_blue_idx, 3)
+                # Confirm audio events: play image1 -> preempt_stop image1 -> play image2 -> stop image2 (audio_cut_on_fade=true!)
+                kinds = [(kind, name) for _, kind, name, _ in audio.events]
+                self.assertEqual(
+                    kinds,
+                    [
+                        ("play", "image1.wav"),
+                        ("preempt_stop", "image1.wav"),
+                        ("play", "image2.wav"),
+                        ("stop", "image2.wav"),
+                    ],
+                )
+                self.assertIsNone(audio.playing)
+
+                # 4. Unknown asset returns exit code 1
+                rc_bad, _, err_bad, _ = _run_cli(sock_path, "does_not_exist")
+                self.assertEqual(rc_bad, 1)
+                self.assertIn("unknown asset", err_bad)
+
+                # 5. honk list --json
+                rc_l, out_l, err_l, _ = _run_cli(sock_path, "list", "--json")
+                self.assertEqual(rc_l, 0, err_l)
+                listed = json.loads(out_l)
+                names = [a["name"] for a in listed["data"]["assets"]]
+                self.assertEqual(names, ["image1", "image2"])
+
+                # 6. Dynamic asset addition + honk reload
+                Image.new("RGB", (width, height), (0, 240, 0)).save(assets_dir / "image3.png")
+                rc_r, out_r, err_r, _ = _run_cli(sock_path, "reload", "--json")
+                self.assertEqual(rc_r, 0, err_r)
+                reloaded = json.loads(out_r)
+                self.assertEqual(reloaded["data"]["assets"], ["image1", "image2", "image3"])
+
+                rc_t3, _, err_t3, _ = _run_cli(sock_path, "trigger", "image3")
+                self.assertEqual(rc_t3, 0, err_t3)
+
+                # 7. honk status --json
+                rc_s, out_s, _, _ = _run_cli(sock_path, "status", "--json")
+                status_data = json.loads(out_s)["data"]
+                self.assertEqual(status_data["assets_loaded"], 3)
+                self.assertGreaterEqual(status_data["triggers_handled"], 4)
+            finally:
+                daemon.stop()
+                thread.join(timeout=3.0)
+                self.assertFalse(thread.is_alive())
+                self.assertFalse(os.path.exists(sock_path))
+
+
+if __name__ == "__main__":
+    unittest.main()

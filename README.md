@@ -1,1 +1,451 @@
-Initial commit
+# honk — Virtual Camera & Microphone Trigger System (Ubuntu 24.04)
+
+`honk` is a persistent user-session daemon (`honkd`) and fast CLI client (`honk`) for **Ubuntu 24.04 LTS** that exposes a virtual webcam (**Honk Virtual Camera**, `/dev/video10`) and a virtual microphone (**Honk Virtual Mic**, PipeWire) to desktop and browser applications.
+
+When triggered via the CLI (`honk <asset_name>`) or a mapped keyboard shortcut / macro pad button, `honkd`:
+
+1. Continuously passes through your chosen **physical webcam** (or a static `idle_color` / `idle_image` when none is selected) to `/dev/video10`, and on trigger immediately overlays the asset's image at **100% opacity** and smoothly alpha-fades it back to the live camera (or idle frame) over **1.0 second**.
+2. Continuously mixes your chosen **physical microphone** (optional) and simultaneously plays the paired audio clip exclusively into **Honk Virtual Mic** with **zero bleed** into your default desktop speakers.
+3. Immediately preempts any in-progress fade and sound effect if you trigger another asset mid-fade.
+
+---
+
+## Architecture
+
+```text
++-----------------------+       Unix Domain Socket        +------------------------------------+
+|  Trigger Layer        |   ($XDG_RUNTIME_DIR/honk.sock)  |  Daemon (systemd --user: honkd)    |
+|  - `honk image1`      | ------------------------------> |  - Command Parser & Asset Resolver |
+|  - `honk select`      |                                 |  - Preemption & Fade State Machine |
+|  - Desktop Hotkey     |                                 +-----------------+------------------+
++-----------------------+                                                   |
+                                                           Simultaneous Trigger (t = 0.0s)
+                                                   +------------------------+------------------------+
+                                                   |                                                 |
+                                                   v                                                 v
++---------------------------------+  (optional)   +---------------------------------+   +---------------------------------+
+| Physical Webcam (/dev/video0)   | ------------> |  Video Engine (Continuous 30fps)|   |  Audio Engine + Mic Passthrough |
+| via ffmpeg low-latency capture  |               |  - Live camera or idle frame    |   |  - pw-play (sound effects)      |
++---------------------------------+               |  - t=0.0s: 100% opacity overlay |   |  - pw-loopback (physical mic)   |
+                                                  |  - t=0.0->1.0s: alpha fade-out  |   |  - Both target honk_audio_sink  |
+                                                  +----------------+----------------+   +----------------+----------------+
+                                                                   |                                     |
+                                                                   v                                     v
+                                                  +---------------------------------+   +---------------------------------+
+                                                  |  /dev/video10 (v4l2loopback)    |   |  PipeWire Loopback Virtual Mic  |
+                                                  |  "Honk Virtual Camera"          |   |  - Sink:   honk_audio_sink      |
+                                                  +---------------------------------+   |  - Source: honk_virtual_mic     |
+                                                                                        |            ("Honk Virtual Mic") |
+                                                                                        +---------------------------------+
+```
+
+---
+
+## Requirements
+
+- **OS:** Ubuntu 24.04 LTS (kernel 6.8+, PipeWire + WirePlumber default audio stack)
+- **Python:** 3.12+ (Ubuntu 24.04 default)
+- **System packages:**
+  - `v4l2loopback-dkms`, `v4l-utils`
+  - `pipewire`, `pipewire-pulse`, `pipewire-bin`, `wireplumber`, `pulseaudio-utils`
+  - `python3`, `python3-numpy`, `python3-pil`
+  - `ffmpeg` *(required for physical webcam passthrough and non-native audio formats like `.m4a`/`.aac`)*
+
+---
+
+## Quick Start (Automated Install)
+
+Clone the repository and run the installer (it installs missing Ubuntu packages, configures `/dev/video10` + PipeWire virtual mic + `honkd.service`, copies the demo asset, and starts the service):
+
+```bash
+git clone https://github.com/craig-rylance/honk.git
+cd honk
+
+# Preview every step first (optional):
+./scripts/install.sh --with-sample-assets --dry-run
+
+# Run full installation:
+./scripts/install.sh --with-sample-assets
+```
+
+Ensure `~/.local/bin` is on your `PATH` (Ubuntu adds it automatically on login if `~/.local/bin` existed; for the current shell run `export PATH="$HOME/.local/bin:$PATH"`), choose your physical webcam and microphone, then verify and trigger:
+
+```bash
+honk select             # interactively pick your physical webcam & mic (optional)
+./scripts/doctor.sh
+honk status
+honk list
+honk demo
+```
+
+> **Secure Boot note:** If your machine has UEFI Secure Boot enabled and `modprobe v4l2loopback` fails with `Key was rejected by service`, see [Secure Boot & MOK Enrollment](#secure-boot--mok-enrollment) below.
+
+---
+
+## Step-by-Step Manual Setup (Ubuntu 24.04 LTS)
+
+If you prefer to install and inspect each component manually instead of running `scripts/install.sh`, follow these steps in order.
+
+### 1. Install System Dependencies
+
+```bash
+sudo apt-get update
+sudo apt-get install -y \
+  v4l2loopback-dkms \
+  v4l-utils \
+  pipewire \
+  pipewire-pulse \
+  pipewire-bin \
+  wireplumber \
+  pulseaudio-utils \
+  python3 \
+  python3-numpy \
+  python3-pil \
+  ffmpeg
+```
+
+### 2. Configure the Virtual Camera (`v4l2loopback` → `/dev/video10`)
+
+Install the persistent kernel module loader, module options, and udev permission rule from [config/](./config):
+
+```bash
+sudo install -Dm644 config/modules-load.d/honk-v4l2.conf /etc/modules-load.d/honk-v4l2.conf
+sudo install -Dm644 config/modprobe.d/honk-v4l2.conf /etc/modprobe.d/honk-v4l2.conf
+sudo install -Dm644 config/udev/99-honk-v4l2.rules /etc/udev/rules.d/99-honk-v4l2.rules
+```
+
+Grant your user video access and reload udev:
+
+```bash
+sudo usermod -aG video "$USER"
+sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=video4linux
+```
+
+Load the kernel module now and verify `/dev/video10`:
+
+```bash
+sudo modprobe v4l2loopback
+v4l2-ctl --list-devices
+ls -l /dev/video10
+```
+
+Expected output includes:
+
+```text
+Honk Virtual Camera (platform:v4l2loopback-000):
+	/dev/video10
+```
+
+> **Why `exclusive_caps=1`?** Chromium, Chrome, Firefox, Electron apps (Discord, Slack, Teams), and OBS only enumerate a `v4l2loopback` node as a capture camera when `exclusive_caps=1` is set and a producer (`honkd`) actively holds the output stream open.
+
+#### Secure Boot & MOK Enrollment
+
+If UEFI Secure Boot is enabled (`mokutil --sb-state`), Ubuntu's kernel requires third-party DKMS modules to be signed by an enrolled Machine Owner Key (MOK):
+
+1. Check if a signed distro package exists for your exact running kernel:
+   ```bash
+   apt-cache pkgnames | grep "v4l2loopback-$(uname -r)"
+   ```
+   If available, installing it avoids manual MOK enrollment.
+2. Otherwise, enroll the DKMS MOK generated by Ubuntu's `dkms` package:
+   ```bash
+   sudo mokutil --import /var/lib/shim-signed/mok/MOK.der
+   ```
+   Set a one-time enrollment password, reboot, choose **Enroll MOK → Continue → Yes** in the blue MOK Manager screen, and boot back into Ubuntu. `v4l2loopback` will then load cleanly at boot via `/etc/modules-load.d/honk-v4l2.conf`.
+
+### 3. Configure the PipeWire Virtual Microphone
+
+Install the PipeWire user drop-in ([config/pipewire/99-honk-virtual-mic.conf](./config/pipewire/99-honk-virtual-mic.conf)):
+
+```bash
+install -Dm644 config/pipewire/99-honk-virtual-mic.conf \
+  ~/.config/pipewire/pipewire.conf.d/99-honk-virtual-mic.conf
+```
+
+This uses PipeWire's `libpipewire-module-loopback` to create:
+- Playback sink **`honk_audio_sink`** (target for `honkd` audio playback)
+- Virtual microphone source **`honk_virtual_mic`** (displayed as **Honk Virtual Mic** in apps/browsers)
+- Both configured with `priority.session = 0` and `priority.driver = 0` so WirePlumber never switches your default desktop speakers or physical microphone.
+
+Restart your user PipeWire/WirePlumber services and verify:
+
+```bash
+systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service
+pactl list sinks short | grep honk_audio_sink
+pactl list sources short | grep honk_virtual_mic
+```
+
+### 4. Install `honk` and `honkd`
+
+**Option A — Fast zero-venv user install (recommended, matches `systemd/honkd.service`):**
+
+```bash
+./scripts/install.sh --user-only --no-enable --with-sample-assets
+```
+
+This installs the package to `~/.local/share/honk/pkg/honk`, places lightweight executable launchers in `~/.local/bin/honk` and `~/.local/bin/honkd`, and copies the example configuration to `~/.config/honk/config.toml` (without overwriting an existing config).
+
+**Option B — Isolated virtual environment / `pipx`:**
+
+```bash
+python3 -m venv --system-site-packages ~/.local/share/honk/venv
+~/.local/share/honk/venv/bin/pip install --no-deps --no-build-isolation .
+mkdir -p ~/.local/bin
+ln -sf ~/.local/share/honk/venv/bin/honk ~/.local/bin/honk
+ln -sf ~/.local/share/honk/venv/bin/honkd ~/.local/bin/honkd
+```
+
+Make sure `~/.local/bin` is on your `PATH`:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+### 5. Configure Assets & `~/.config/honk/config.toml`
+
+Copy [config/honk/config.example.toml](./config/honk/config.example.toml) to `~/.config/honk/config.toml` (already done if you used `install.sh`) and place your assets in `~/.local/share/honk/assets/`.
+
+#### Convention-Based Discovery (Zero Config Needed)
+
+Drop matching image and audio files into `~/.local/share/honk/assets/`:
+
+```text
+~/.local/share/honk/assets/
+├── demo.png
+├── demo.wav
+├── airhorn.webp
+├── airhorn.mp3
+└── reaction.jpg   # visual-only assets work too
+```
+
+- Supported image extensions (priority order): `.png`, `.jpg`, `.jpeg`, `.webp` (PNG/WebP alpha transparency is composited cleanly over the idle background; EXIF orientation is respected).
+- Supported native audio extensions: `.wav`, `.flac`, `.ogg`, `.mp3` (plus `.opus`, `.aiff`; other formats like `.m4a`/`.aac` automatically decode via `ffmpeg` when installed).
+
+#### Explicit Mapping & Per-Asset Overrides (`config.toml`)
+
+```toml
+[video]
+device = "/dev/video10"
+input_device = ""           # optional physical camera (e.g. "/dev/v4l/by-id/..." or "/dev/video0")
+input_format = "auto"       # "auto", "mjpeg", or "yuyv422"
+input_fit_mode = "cover"    # "cover", "contain", or "stretch"
+width = 1280
+height = 720
+fps = 30
+pixel_format = "YUYV"       # "YUYV" or "RGB24"
+idle_color = "#000000"      # fallback background when no physical camera is active
+# idle_image = "idle.png"   # optional static idle background image
+fit_mode = "contain"        # "contain" (letterbox), "cover" (crop), "stretch"
+
+[audio]
+target = "honk_audio_sink"
+source = "honk_virtual_mic"
+input_source = ""           # optional physical PipeWire mic mixed into Honk Virtual Mic
+latency_ms = 20
+default_volume = 1.0
+preempt = true
+
+[fade]
+duration_ms = 1000
+curve = "linear"            # "linear", "ease-out", or "ease-in-out"
+audio_cut_on_fade = false
+
+[assets.image1]
+image = "image1.png"
+audio = "image1.wav"
+fade_duration_ms = 1000
+fade_curve = "linear"
+volume = 1.0
+audio_cut_on_fade = false
+```
+
+All images are resized, composited, and converted to YUYV/RGB24 in memory on startup and on `honk reload` (or `SIGHUP`), keeping trigger latency near zero and idle CPU near 0%.
+
+### 6. Enable & Start the `systemd --user` Service
+
+Install [systemd/honkd.service](./systemd/honkd.service):
+
+```bash
+install -Dm644 systemd/honkd.service ~/.config/systemd/user/honkd.service
+systemctl --user daemon-reload
+systemctl --user enable --now honkd.service
+```
+
+Check service health and logs:
+
+```bash
+systemctl --user status honkd.service
+honk status
+journalctl --user -u honkd.service -f
+```
+
+---
+
+## Choosing Your Physical Camera & Microphone
+
+By default, `honk` outputs a solid black idle frame on **Honk Virtual Camera** and sound effects only on **Honk Virtual Mic**. To use your real webcam and real microphone as the live base inputs (so triggered PNGs overlay and fade back onto your live webcam, and your voice mixes cleanly with sound effects on calls):
+
+### List Available Physical Devices
+
+```bash
+honk devices
+```
+
+This lists all physical V4L2 capture cameras (showing pixel formats like `[MJPG, YUYV]` vs greyscale IR sensors `[GREY]`, plus reboot-stable `/dev/v4l/by-id/...` paths) and all physical PipeWire microphone sources (marking your `[default]` mic), while automatically filtering out UVC metadata nodes, PipeWire sink monitors, and Honk's own virtual devices.
+
+### Interactive Selection (Recommended)
+
+```bash
+honk select
+```
+
+Pick your camera and microphone by number (or `0` to disable passthrough, or press `Enter` to keep your current choice). `honk select`:
+- Saves `video.input_device` (preferring the reboot-stable `/dev/v4l/by-id/...` symlink so USB renumbering never breaks your selection) and `audio.input_source` into `~/.config/honk/config.toml`.
+- Automatically reloads a running `honkd` so the new physical camera and microphone switch **live without dropping `/dev/video10` or restarting your video call**.
+
+### Non-Interactive Selection
+
+```bash
+# Select by device index from `honk devices`:
+honk select --camera 1 --mic 1
+
+# Select by explicit device path / PipeWire node name:
+honk select \
+  --camera /dev/v4l/by-id/usb-Wistron_Tech._Inc._Dell_Webcam_WB3023_...-video-index0 \
+  --mic alsa_input.usb-0c76_USB_PnP_Audio_Device-00.mono-fallback
+
+# Automatically pick the first RGB camera and default physical mic:
+honk select --camera auto --mic auto
+
+# Disable passthrough (return to static idle frame / sound effects only):
+honk select --camera none --mic none
+```
+
+- **Transparent PNG overlays:** Images with transparency (such as `demo.png`) composite directly over your live webcam feed, keeping your live video visible around the graphic while it fades out.
+- **Unplug/reconnect resilience:** If a USB webcam or mic is temporarily busy or unplugged, `honkd` falls back cleanly to `idle_color`/`idle_image` without dropping `/dev/video10` and reconnects automatically.
+- **Loopback safety:** `honk` prevents selecting `/dev/video10`, `honk_virtual_mic`, or `honk_audio_sink.monitor` as inputs, and runs `pw-loopback` with `node.dont-reconnect=true` so audio never leaks to desktop speakers.
+
+---
+
+## CLI Usage
+
+```bash
+honk <asset_name>           # Trigger an asset (exits < 50 ms)
+honk trigger <asset_name>   # Explicit form (works even if an asset is named 'list' or 'status')
+honk list                   # List all loaded configured and discovered assets
+honk list --json            # Machine-readable asset list
+honk devices                # List available physical cameras and microphones
+honk devices --json         # Machine-readable device list
+honk select                 # Interactively pick physical camera & microphone inputs
+honk select --camera ... --mic ...  # Non-interactive physical input selection
+honk reload                 # Reload config.toml, assets, and physical inputs live
+honk status                 # Check daemon, /dev/video10, PipeWire, and passthrough health
+honk status --json          # Machine-readable health output
+```
+
+Exit codes:
+- `0`: Success (and healthy for `honk status`)
+- `1`: Unknown asset, daemon not running, IPC error, or degraded health on `honk status`
+- `2`: Invalid CLI arguments
+
+---
+
+## Keyboard Shortcuts & Macro Pad / Stream Deck Integration
+
+### GNOME Desktop Custom Keyboard Shortcuts
+
+1. Open **Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts**.
+2. Click **+** to add a shortcut:
+   - **Name:** `Honk Demo`
+   - **Command:** `/home/<your-username>/.local/bin/honk demo` *(use the full absolute path because GNOME desktop launchers may not include `~/.local/bin` in `PATH`)*
+   - **Shortcut:** Press your desired hotkey (e.g., `Ctrl+Alt+H` or a dedicated macro key).
+
+### Physical Macro Pads / Stream Decks
+
+Configure each physical button to execute:
+
+```text
+/home/<your-username>/.local/bin/honk <asset_name>
+```
+
+Because `honk` only imports Python's standard library and sends a single line over `$XDG_RUNTIME_DIR/honk.sock`, rapid repeated presses complete in well under 50 ms and preempt cleanly.
+
+---
+
+## Browser & Conferencing App Validation
+
+1. Start a local static server from the repository root (browsers require `localhost` or HTTPS for `getUserMedia`):
+   ```bash
+   python3 -m http.server 8765 --bind 127.0.0.1
+   ```
+2. Open **http://127.0.0.1:8765/examples/webrtc-test.html** in Chrome or Firefox.
+3. Click **Start Preview** and grant camera/microphone permissions. The page automatically selects **Honk Virtual Camera** and **Honk Virtual Mic**.
+4. In a terminal, run:
+   ```bash
+   honk demo
+   ```
+5. Verify:
+   - **Video:** `HONK!` appears immediately at 100% opacity and fades smoothly to black over 1.0 second.
+   - **Audio:** The Virtual Mic VU meter deflects immediately in sync with frame 0, while **nothing plays out of your desktop speakers** (unless you explicitly check *Monitor mic on local speakers*).
+   - **Preemption:** Running `honk demo` twice within 0.3 seconds immediately restarts both the fade and audio cleanly.
+6. In **Google Meet, Discord, Slack, Zoom, Teams, or OBS**, select:
+   - Camera: **Honk Virtual Camera**
+   - Microphone: **Honk Virtual Mic**
+
+---
+
+## Reboot Persistence Verification
+
+After rebooting Ubuntu 24.04 and logging into your desktop session, all three layers should initialize automatically with no manual commands:
+
+```bash
+./scripts/doctor.sh
+honk status
+```
+
+Verify:
+1. `/dev/video10` exists (`Honk Virtual Camera`) via `/etc/modules-load.d/honk-v4l2.conf` and `/etc/modprobe.d/honk-v4l2.conf`.
+2. `honk_audio_sink` and `honk_virtual_mic` exist via `~/.config/pipewire/pipewire.conf.d/99-honk-virtual-mic.conf`.
+3. `honkd.service` is active via `systemctl --user is-active honkd.service`.
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause & Fix |
+|---|---|
+| `modprobe v4l2loopback` fails (`Key was rejected by service`) | UEFI Secure Boot is enabled and the DKMS module is unsigned. Follow [Secure Boot & MOK Enrollment](#secure-boot--mok-enrollment). |
+| `Permission denied opening /dev/video10` | Run `sudo usermod -aG video "$USER"` and log out/in, or install [config/udev/99-honk-v4l2.rules](./config/udev/99-honk-v4l2.rules) and reload udev. |
+| Browser does not list `Honk Virtual Camera` | Confirm `exclusive_caps=1` in `/etc/modprobe.d/honk-v4l2.conf` and confirm `honkd.service` is running (browsers hide `exclusive_caps=1` nodes until a writer opens them). |
+| `honk status` reports `sink=honk_audio_sink(MISSING)` or `mic=honk_virtual_mic(MISSING)` | Confirm `~/.config/pipewire/pipewire.conf.d/99-honk-virtual-mic.conf` is installed and run `systemctl --user restart pipewire pipewire-pulse wireplumber`. |
+| Audio fails silently on trigger | `honkd` launches `pw-play` with `-P '{ node.dont-reconnect = true }'` specifically so misconfigured audio **never leaks to desktop speakers**. Check `honk status` and `journalctl --user -u honkd`. |
+| `honk: command not found` | Add `export PATH="$HOME/.local/bin:$PATH"` to `~/.bashrc` or invoke `~/.local/bin/honk` directly. |
+| Changed video resolution/format in `config.toml` | Run `systemctl --user restart honkd.service` (`honk reload` hot-reloads assets, fade settings, idle image, and audio settings without breaking active camera consumers). |
+
+---
+
+## Running the Isolated Test Suite
+
+All tests run in isolated temporary directories (and an isolated private PipeWire session with host hardware monitors disabled) without modifying your system:
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
+
+---
+
+## Uninstallation
+
+Remove user-level binaries, PipeWire virtual mic drop-in, and systemd unit (preserving your `config.toml` and assets):
+
+```bash
+./scripts/uninstall.sh
+```
+
+To also remove `/etc` v4l2loopback configuration and purge your config/assets:
+
+```bash
+./scripts/uninstall.sh --system --purge-data
+```
+

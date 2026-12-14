@@ -1,0 +1,752 @@
+"""V4L2 virtual camera output, physical camera input, pixel encoding, and frame compositing."""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import logging
+import os
+import shutil
+import signal
+import stat
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any, Protocol
+
+import numpy as np
+
+from honk.config import VideoConfig
+from honk.v4l2 import (
+    PIXEL_FORMAT_FOURCC,
+    V4L2_BUF_TYPE_VIDEO_CAPTURE,
+    V4L2_BUF_TYPE_VIDEO_OUTPUT,
+    V4L2_CAP_VIDEO_CAPTURE,
+    V4L2_CAP_VIDEO_OUTPUT,
+    V4L2_COLORSPACE_SRGB,
+    V4L2_FIELD_NONE,
+    V4L2_PIX_FMT_MJPEG,
+    V4L2_PIX_FMT_RGB24,
+    V4L2_PIX_FMT_YUYV,
+    V4L2Capability,
+    V4L2FmtDesc,
+    V4L2Format,
+    V4L2Fract,
+    V4L2OutputParm,
+    V4L2PixFormat,
+    V4L2StreamParm,
+    VIDIOC_ENUM_FMT,
+    VIDIOC_G_FMT,
+    VIDIOC_QUERYCAP,
+    VIDIOC_S_FMT,
+    VIDIOC_S_PARM,
+    query_v4l2_device,
+    v4l2_fourcc,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class VideoDeviceError(RuntimeError):
+    """Raised when the virtual camera device cannot be opened or configured."""
+
+
+def frame_byte_size(width: int, height: int, pixel_format: str) -> int:
+    fmt = pixel_format.upper()
+    if fmt == "YUYV":
+        return width * height * 2
+    if fmt == "RGB24":
+        return width * height * 3
+    raise ValueError(f"Unsupported pixel format: {pixel_format!r}")
+
+
+def frame_array_shape(width: int, height: int, pixel_format: str) -> tuple[int, ...]:
+    fmt = pixel_format.upper()
+    if fmt == "YUYV":
+        return (height, width * 2)
+    if fmt == "RGB24":
+        return (height, width, 3)
+    raise ValueError(f"Unsupported pixel format: {pixel_format!r}")
+
+
+def rgb_to_yuyv(rgb: np.ndarray) -> np.ndarray:
+    """Convert an (H, W, 3) uint8 RGB array to packed (H, W*2) uint8 BT.601 YUYV."""
+    if rgb.ndim != 3 or rgb.shape[2] != 3:
+        raise ValueError(f"Expected (H, W, 3) RGB array, got shape {rgb.shape}")
+    height, width, _ = rgb.shape
+    if width % 2 != 0:
+        raise ValueError(f"YUYV requires an even width, got {width}")
+
+    r = rgb[:, :, 0].astype(np.int32)
+    g = rgb[:, :, 1].astype(np.int32)
+    b = rgb[:, :, 2].astype(np.int32)
+
+    y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16
+    r_pair = (r[:, 0::2] + r[:, 1::2] + 1) >> 1
+    g_pair = (g[:, 0::2] + g[:, 1::2] + 1) >> 1
+    b_pair = (b[:, 0::2] + b[:, 1::2] + 1) >> 1
+
+    u = ((-38 * r_pair - 74 * g_pair + 112 * b_pair + 128) >> 8) + 128
+    v = ((112 * r_pair - 94 * g_pair - 18 * b_pair + 128) >> 8) + 128
+
+    out = np.empty((height, width * 2), dtype=np.uint8)
+    out[:, 0::4] = np.clip(y[:, 0::2], 16, 235)
+    out[:, 1::4] = np.clip(u, 16, 240)
+    out[:, 2::4] = np.clip(y[:, 1::2], 16, 235)
+    out[:, 3::4] = np.clip(v, 16, 240)
+    return out
+
+
+def yuyv_to_rgb(yuyv: np.ndarray, width: int, height: int) -> np.ndarray:
+    """Decode packed YUYV bytes/array back to (H, W, 3) uint8 RGB."""
+    arr = np.asarray(yuyv, dtype=np.uint8).reshape(height, width * 2)
+    y0 = arr[:, 0::4].astype(np.int32) - 16
+    u = arr[:, 1::4].astype(np.int32) - 128
+    y1 = arr[:, 2::4].astype(np.int32) - 16
+    v = arr[:, 3::4].astype(np.int32) - 128
+
+    c0 = 298 * y0
+    c1 = 298 * y1
+    r0 = (c0 + 409 * v + 128) >> 8
+    g0 = (c0 - 100 * u - 208 * v + 128) >> 8
+    b0 = (c0 + 516 * u + 128) >> 8
+
+    r1 = (c1 + 409 * v + 128) >> 8
+    g1 = (c1 - 100 * u - 208 * v + 128) >> 8
+    b1 = (c1 + 516 * u + 128) >> 8
+
+    rgb = np.empty((height, width, 3), dtype=np.uint8)
+    rgb[:, 0::2, 0] = np.clip(r0, 0, 255)
+    rgb[:, 0::2, 1] = np.clip(g0, 0, 255)
+    rgb[:, 0::2, 2] = np.clip(b0, 0, 255)
+    rgb[:, 1::2, 0] = np.clip(r1, 0, 255)
+    rgb[:, 1::2, 1] = np.clip(g1, 0, 255)
+    rgb[:, 1::2, 2] = np.clip(b1, 0, 255)
+    return rgb
+
+
+def encode_rgb_frame(rgb: np.ndarray, pixel_format: str) -> np.ndarray:
+    """Encode an (H, W, 3) uint8 RGB array into a contiguous output frame array."""
+    fmt = pixel_format.upper()
+    if fmt == "YUYV":
+        return np.ascontiguousarray(rgb_to_yuyv(rgb), dtype=np.uint8)
+    if fmt == "RGB24":
+        return np.ascontiguousarray(rgb, dtype=np.uint8)
+    raise ValueError(f"Unsupported pixel format: {pixel_format!r}")
+
+
+def encode_alpha_mask_256(alpha_u8: np.ndarray, pixel_format: str) -> np.ndarray | None:
+    """Expand an (H, W) uint8 alpha channel to [0, 256] matching the encoded frame shape.
+
+    Returns None when the entire image is opaque (fast path).
+    """
+    if alpha_u8.ndim != 2:
+        raise ValueError(f"Expected (H, W) alpha array, got shape {alpha_u8.shape}")
+    if np.all(alpha_u8 == 255):
+        return None
+    a = alpha_u8.astype(np.int32)
+    a256 = a + (a >> 7)  # exact mapping: 0 -> 0, 255 -> 256
+    fmt = pixel_format.upper()
+    if fmt == "RGB24":
+        return np.ascontiguousarray(a256[:, :, None])
+    if fmt == "YUYV":
+        height, width = alpha_u8.shape
+        out = np.empty((height, width * 2), dtype=np.int32)
+        a_even = a256[:, 0::2]
+        a_odd = a256[:, 1::2]
+        a_pair = (a_even + a_odd + 1) >> 1
+        out[:, 0::4] = a_even
+        out[:, 1::4] = a_pair
+        out[:, 2::4] = a_odd
+        out[:, 3::4] = a_pair
+        return out
+    raise ValueError(f"Unsupported pixel format: {pixel_format!r}")
+
+
+class FrameCompositor:
+    """Pre-allocated, overflow-safe linear alpha compositor for static or live backgrounds."""
+
+    def __init__(self, idle_frame: np.ndarray) -> None:
+        self._idle_u8 = np.ascontiguousarray(idle_frame, dtype=np.uint8)
+        self._idle_i32 = self._idle_u8.astype(np.int32)
+        self._scratch_i32 = np.empty_like(self._idle_i32)
+        self._bg_i32 = np.empty_like(self._idle_i32)
+        self._fg_i32 = np.empty_like(self._idle_i32)
+        self._weight_i32 = np.empty_like(self._idle_i32)
+        self._out_u8 = np.empty_like(self._idle_u8)
+
+    @property
+    def idle_frame(self) -> np.ndarray:
+        return self._idle_u8
+
+    def update_idle(self, idle_frame: np.ndarray) -> None:
+        self._idle_u8 = np.ascontiguousarray(idle_frame, dtype=np.uint8)
+        self._idle_i32 = self._idle_u8.astype(np.int32)
+        if self._scratch_i32.shape != self._idle_i32.shape:
+            self._scratch_i32 = np.empty_like(self._idle_i32)
+            self._bg_i32 = np.empty_like(self._idle_i32)
+            self._fg_i32 = np.empty_like(self._idle_i32)
+            self._weight_i32 = np.empty_like(self._idle_i32)
+            self._out_u8 = np.empty_like(self._idle_u8)
+
+    def compose(
+        self,
+        full_frame: np.ndarray | None,
+        delta_i16: np.ndarray | None,
+        alpha: float,
+        *,
+        live_bg: np.ndarray | None = None,
+        fg_frame: np.ndarray | None = None,
+        alpha_mask_256: np.ndarray | None = None,
+    ) -> memoryview:
+        """Return a memoryview of the output frame bytes for the given alpha."""
+        weight = int(round(alpha * 256.0)) if alpha > 0.0 else 0
+
+        if live_bg is not None and live_bg.shape == self._idle_u8.shape:
+            fg = fg_frame if fg_frame is not None else full_frame
+            if fg is None or weight <= 0:
+                return memoryview(live_bg)
+            if alpha_mask_256 is None:
+                if weight >= 256:
+                    return memoryview(fg)
+                np.copyto(self._bg_i32, live_bg, casting="unsafe")
+                np.copyto(self._fg_i32, fg, casting="unsafe")
+                np.subtract(self._fg_i32, self._bg_i32, out=self._scratch_i32)
+                self._scratch_i32 *= weight
+                self._scratch_i32 += 128
+                self._scratch_i32 >>= 8
+                self._scratch_i32 += self._bg_i32
+                np.clip(self._scratch_i32, 0, 255, out=self._scratch_i32)
+                np.copyto(self._out_u8, self._scratch_i32, casting="unsafe")
+                return memoryview(self._out_u8)
+
+            # Per-pixel alpha (e.g. transparent PNG badge or letterboxed image over live webcam)
+            np.copyto(self._bg_i32, live_bg, casting="unsafe")
+            np.copyto(self._fg_i32, fg, casting="unsafe")
+            np.subtract(self._fg_i32, self._bg_i32, out=self._scratch_i32)
+            np.multiply(alpha_mask_256, min(weight, 256), out=self._weight_i32)
+            self._scratch_i32 *= self._weight_i32
+            self._scratch_i32 += 32768
+            self._scratch_i32 >>= 16
+            self._scratch_i32 += self._bg_i32
+            np.clip(self._scratch_i32, 0, 255, out=self._scratch_i32)
+            np.copyto(self._out_u8, self._scratch_i32, casting="unsafe")
+            return memoryview(self._out_u8)
+
+        # Static idle background fast path
+        if full_frame is None or delta_i16 is None or weight <= 0:
+            return memoryview(self._idle_u8)
+        if weight >= 256:
+            return memoryview(full_frame)
+
+        np.multiply(delta_i16, weight, out=self._scratch_i32)
+        self._scratch_i32 += 128
+        self._scratch_i32 >>= 8
+        self._scratch_i32 += self._idle_i32
+        np.clip(self._scratch_i32, 0, 255, out=self._scratch_i32)
+        np.copyto(self._out_u8, self._scratch_i32, casting="unsafe")
+        return memoryview(self._out_u8)
+
+
+class VideoInputSource(Protocol):
+    """Live background video source feeding raw frames in the target output format."""
+
+    device_label: str
+
+    @property
+    def is_live(self) -> bool: ...
+
+    def latest_frame(self) -> np.ndarray | None: ...
+
+    def status(self) -> dict[str, Any]: ...
+
+    def close(self) -> None: ...
+
+
+def _read_exact(stream: Any, size: int) -> bytearray | None:
+    buf = bytearray(size)
+    view = memoryview(buf)
+    got = 0
+    while got < size:
+        n = stream.readinto(view[got:])
+        if not n:
+            return None
+        got += n
+    return buf
+
+
+class FFmpegVideoInput:
+    """Captures a physical V4L2 camera (or test stream) via ffmpeg on a background thread."""
+
+    def __init__(
+        self,
+        config: VideoConfig,
+        *,
+        stale_timeout_s: float = 2.0,
+        retry_interval_s: float = 2.0,
+    ) -> None:
+        if not config.input_device:
+            raise ValueError("FFmpegVideoInput requires config.input_device")
+        self.config = config
+        self.device_label = config.input_device
+        self._shape = frame_array_shape(config.width, config.height, config.pixel_format)
+        self._frame_size = frame_byte_size(config.width, config.height, config.pixel_format)
+        self._stale_timeout_s = stale_timeout_s
+        self._retry_interval_s = retry_interval_s
+
+        self._lock = threading.Lock()
+        self._latest: np.ndarray | None = None
+        self._latest_at: float = 0.0
+        self._frames_captured: int = 0
+        self._last_error: str | None = None
+
+        self._stop_event = threading.Event()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._thread = threading.Thread(
+            target=self._reader_loop,
+            name="honkd-video-input",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _scale_filter(self) -> str:
+        w, h = self.config.width, self.config.height
+        mode = self.config.input_fit_mode
+        if mode == "cover":
+            return f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"
+        if mode == "contain":
+            r, g, b = self.config.idle_rgb
+            color = f"0x{r:02x}{g:02x}{b:02x}"
+            return f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color={color}"
+        return f"scale={w}:{h}"
+
+    def _build_ffmpeg_cmd(self, ffmpeg_bin: str, *, relaxed_v4l2: bool = False) -> list[str]:
+        src = self.config.input_device or ""
+        out_pix_fmt = "yuyv422" if self.config.pixel_format == "YUYV" else "rgb24"
+        cmd = [
+            ffmpeg_bin,
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+        ]
+
+        if src.startswith("lavfi:"):
+            cmd.extend(["-re", "-f", "lavfi", "-i", src[6:]])
+        elif src.startswith("file:"):
+            cmd.extend(["-re", "-stream_loop", "-1", "-i", src[5:]])
+        else:
+            cmd.extend(["-f", "v4l2"])
+            if not relaxed_v4l2:
+                fmt = self.config.input_format
+                if fmt == "auto":
+                    info = query_v4l2_device(src)
+                    if info and "MJPG" in info.get("formats", []):
+                        cmd.extend(["-input_format", "mjpeg"])
+                elif fmt:
+                    cmd.extend(["-input_format", fmt])
+                cmd.extend(
+                    [
+                        "-video_size",
+                        f"{self.config.width}x{self.config.height}",
+                        "-framerate",
+                        str(self.config.fps),
+                    ]
+                )
+            cmd.extend(["-i", src])
+
+        cmd.extend(
+            [
+                "-vf",
+                self._scale_filter(),
+                "-pix_fmt",
+                out_pix_fmt,
+                "-an",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ]
+        )
+        return cmd
+
+    def _terminate_proc(self, proc: subprocess.Popen[bytes] | None) -> None:
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            proc.terminate()
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            try:
+                proc.wait(timeout=0.3)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def _reader_loop(self) -> None:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin is None:
+            msg = "ffmpeg not found in PATH (required for physical camera passthrough)"
+            logger.error("%s", msg)
+            with self._lock:
+                self._last_error = msg
+            return
+
+        relaxed = False
+        while not self._stop_event.is_set():
+            cmd = self._build_ffmpeg_cmd(ffmpeg_bin, relaxed_v4l2=relaxed)
+            got_frame = False
+            proc: subprocess.Popen[bytes] | None = None
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+                with self._lock:
+                    self._proc = proc
+                assert proc.stdout is not None
+                logger.info(
+                    "Started physical camera capture from %s (%dx%d@%dfps, relaxed=%s)",
+                    self.device_label,
+                    self.config.width,
+                    self.config.height,
+                    self.config.fps,
+                    relaxed,
+                )
+                while not self._stop_event.is_set():
+                    raw = _read_exact(proc.stdout, self._frame_size)
+                    if raw is None:
+                        break
+                    frame = np.frombuffer(raw, dtype=np.uint8).reshape(self._shape)
+                    now = time.monotonic()
+                    with self._lock:
+                        self._latest = frame
+                        self._latest_at = now
+                        self._frames_captured += 1
+                        self._last_error = None
+                    got_frame = True
+            except OSError as exc:
+                with self._lock:
+                    self._last_error = str(exc)
+                logger.warning("Failed to start camera capture for %s: %s", self.device_label, exc)
+            finally:
+                stderr_text = ""
+                if proc is not None:
+                    self._terminate_proc(proc)
+                    if proc.stderr is not None:
+                        try:
+                            stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                        except OSError:
+                            pass
+                        proc.stderr.close()
+                    if proc.stdout is not None:
+                        proc.stdout.close()
+                with self._lock:
+                    self._proc = None
+                    if not self._stop_event.is_set() and stderr_text:
+                        self._last_error = stderr_text.splitlines()[-1]
+
+            if self._stop_event.is_set():
+                break
+
+            # If explicit size/rate/format negotiation failed immediately on a V4L2 camera,
+            # retry immediately once letting V4L2 choose its native mode.
+            if not got_frame and not relaxed and not self.device_label.startswith(("lavfi:", "file:")):
+                logger.info(
+                    "Retrying %s with native V4L2 camera settings (ffmpeg stderr: %s)",
+                    self.device_label,
+                    stderr_text or "none",
+                )
+                relaxed = True
+                continue
+
+            if not got_frame:
+                relaxed = False
+            self._stop_event.wait(self._retry_interval_s)
+
+    @property
+    def is_live(self) -> bool:
+        with self._lock:
+            return (
+                self._latest is not None
+                and (time.monotonic() - self._latest_at) <= self._stale_timeout_s
+            )
+
+    def latest_frame(self) -> np.ndarray | None:
+        with self._lock:
+            if self._latest is None:
+                return None
+            if (time.monotonic() - self._latest_at) > self._stale_timeout_s:
+                return None
+            return self._latest
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            live = (
+                self._latest is not None
+                and (time.monotonic() - self._latest_at) <= self._stale_timeout_s
+            )
+            return {
+                "device": self.device_label,
+                "live": live,
+                "frames_captured": self._frames_captured,
+                "error": self._last_error if not live else None,
+            }
+
+    def close(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            proc = self._proc
+        self._terminate_proc(proc)
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+
+def open_video_input(config: VideoConfig) -> VideoInputSource | None:
+    """Open a live physical camera input if config.input_device is configured."""
+    if not config.input_device:
+        return None
+    return FFmpegVideoInput(config)
+
+
+class FrameSink(Protocol):
+    """Destination that accepts continuous raw video frames."""
+
+    device_label: str
+
+    def write_frame(self, frame: memoryview | bytes | bytearray) -> None: ...
+
+    def close(self) -> None: ...
+
+
+def _write_all(fd: int, data: memoryview | bytes | bytearray) -> None:
+    view = memoryview(data).cast("B")
+    total = len(view)
+    written = 0
+    while written < total:
+        try:
+            n = os.write(fd, view[written:])
+        except InterruptedError:
+            continue
+        if n <= 0:
+            raise OSError(errno.EIO, "Short write to video device")
+        written += n
+
+
+class V4L2OutputDevice:
+    """Writes raw YUYV or RGB24 frames continuously to a v4l2loopback node."""
+
+    def __init__(self, config: VideoConfig) -> None:
+        self.config = config
+        self.device_label = config.device
+        self._fd: int | None = None
+        self._open_and_configure()
+
+    def _open_and_configure(self) -> None:
+        path = self.config.device
+        try:
+            fd = os.open(path, os.O_RDWR)
+        except FileNotFoundError as exc:
+            raise VideoDeviceError(
+                f"Virtual camera device {path} not found. "
+                "Verify v4l2loopback is loaded (`lsmod | grep v4l2loopback`) "
+                "and configured with video_nr=10."
+            ) from exc
+        except PermissionError as exc:
+            raise VideoDeviceError(
+                f"Permission denied opening {path}. "
+                "Add your user to the 'video' group (`sudo usermod -aG video $USER`) "
+                "or install the honk udev rule, then re-login."
+            ) from exc
+        except OSError as exc:
+            raise VideoDeviceError(f"Failed to open {path}: {exc}") from exc
+
+        try:
+            fourcc = PIXEL_FORMAT_FOURCC[self.config.pixel_format]
+            bpp = 2 if self.config.pixel_format == "YUYV" else 3
+            bytes_per_line = self.config.width * bpp
+            size_image = bytes_per_line * self.config.height
+
+            fmt = V4L2Format()
+            fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT
+            fmt.fmt.pix.width = self.config.width
+            fmt.fmt.pix.height = self.config.height
+            fmt.fmt.pix.pixelformat = fourcc
+            fmt.fmt.pix.field = V4L2_FIELD_NONE
+            fmt.fmt.pix.bytesperline = bytes_per_line
+            fmt.fmt.pix.sizeimage = size_image
+            fmt.fmt.pix.colorspace = V4L2_COLORSPACE_SRGB
+
+            fcntl.ioctl(fd, VIDIOC_S_FMT, fmt)
+
+            if fmt.fmt.pix.width != self.config.width or fmt.fmt.pix.height != self.config.height:
+                raise VideoDeviceError(
+                    f"V4L2 device negotiated {fmt.fmt.pix.width}x{fmt.fmt.pix.height}, "
+                    f"expected {self.config.width}x{self.config.height}"
+                )
+
+            # Best-effort stream framerate advertisement.
+            parm = V4L2StreamParm()
+            parm.type = V4L2_BUF_TYPE_VIDEO_OUTPUT
+            parm.parm.output.timeperframe.numerator = 1
+            parm.parm.output.timeperframe.denominator = self.config.fps
+            try:
+                fcntl.ioctl(fd, VIDIOC_S_PARM, parm)
+            except OSError as exc:
+                logger.debug("VIDIOC_S_PARM not supported on %s (continuing): %s", path, exc)
+        except Exception:
+            os.close(fd)
+            raise
+
+        self._fd = fd
+        logger.info(
+            "Configured V4L2 output %s (%dx%d @ %d fps, %s)",
+            path,
+            self.config.width,
+            self.config.height,
+            self.config.fps,
+            self.config.pixel_format,
+        )
+
+    def write_frame(self, frame: memoryview | bytes | bytearray) -> None:
+        if self._fd is None:
+            raise VideoDeviceError("V4L2 output device is closed")
+        _write_all(self._fd, frame)
+
+    def close(self) -> None:
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            finally:
+                self._fd = None
+
+
+class FileFrameSink:
+    """Writes raw frames to a regular file or FIFO (useful for isolated testing)."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.device_label = str(self.path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._fd: int | None = os.open(
+            str(self.path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644
+        )
+
+    def write_frame(self, frame: memoryview | bytes | bytearray) -> None:
+        if self._fd is None:
+            raise VideoDeviceError("FileFrameSink is closed")
+        _write_all(self._fd, frame)
+
+    def close(self) -> None:
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            finally:
+                self._fd = None
+
+
+class NullFrameSink:
+    """Discards frames while counting writes (useful for headless testing)."""
+
+    def __init__(self, label: str = "null") -> None:
+        self.device_label = label
+        self.frames_written = 0
+        self.last_frame_size = 0
+
+    def write_frame(self, frame: memoryview | bytes | bytearray) -> None:
+        self.frames_written += 1
+        self.last_frame_size = len(memoryview(frame).cast("B"))
+
+    def close(self) -> None:
+        pass
+
+
+def open_frame_sink(config: VideoConfig) -> FrameSink:
+    """Open the appropriate FrameSink for config.device."""
+    dev = config.device
+    if dev in ("null", "/dev/null"):
+        return NullFrameSink(dev)
+    if dev.startswith("file:"):
+        return FileFrameSink(dev[5:])
+
+    path = Path(dev)
+    if path.exists():
+        mode = path.stat().st_mode
+        if stat.S_ISCHR(mode):
+            return V4L2OutputDevice(config)
+        if stat.S_ISREG(mode) or stat.S_ISFIFO(mode):
+            return FileFrameSink(path)
+
+    # Non-existent /dev/video* path goes through V4L2OutputDevice for clear diagnostics.
+    return V4L2OutputDevice(config)
+
+
+def inspect_video_device(device_path: str) -> dict[str, Any]:
+    """Inspect a V4L2 device path without disturbing an active stream."""
+    info: dict[str, Any] = {
+        "device": device_path,
+        "exists": False,
+        "readable": False,
+        "writable": False,
+        "is_char_device": False,
+        "driver": None,
+        "card": None,
+        "supports_output": None,
+        "ok": False,
+    }
+    if device_path in ("null", "/dev/null") or device_path.startswith("file:"):
+        info["exists"] = True
+        info["writable"] = True
+        info["ok"] = True
+        info["driver"] = "test-sink"
+        return info
+
+    path = Path(device_path)
+    if not path.exists():
+        return info
+
+    info["exists"] = True
+    st = path.stat()
+    info["is_char_device"] = stat.S_ISCHR(st.st_mode)
+    info["readable"] = os.access(path, os.R_OK)
+    info["writable"] = os.access(path, os.W_OK)
+
+    if not info["is_char_device"]:
+        info["ok"] = info["writable"]
+        return info
+
+    if info["readable"] or info["writable"]:
+        flags = os.O_RDWR if (info["readable"] and info["writable"]) else os.O_RDONLY
+        try:
+            fd = os.open(device_path, flags | os.O_NONBLOCK)
+            try:
+                cap = V4L2Capability()
+                fcntl.ioctl(fd, VIDIOC_QUERYCAP, cap)
+                info["driver"] = cap.driver.decode("utf-8", errors="replace").rstrip("\x00")
+                info["card"] = cap.card.decode("utf-8", errors="replace").rstrip("\x00")
+                caps = cap.device_caps or cap.capabilities
+                info["supports_output"] = bool(caps & V4L2_CAP_VIDEO_OUTPUT)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            info["error"] = str(exc)
+
+    info["ok"] = bool(
+        info["exists"]
+        and info["is_char_device"]
+        and info["writable"]
+        and (info["supports_output"] is not False)
+    )
+    return info

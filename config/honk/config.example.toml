@@ -1,0 +1,83 @@
+# Honk configuration file
+# Default location: ~/.config/honk/config.toml
+#
+# Assets placed in ~/.local/share/honk/assets/ are discovered automatically by
+# matching stem name (e.g. demo.png + demo.wav -> `honk demo`).
+# Use [assets.<name>] tables below to override paths, fade timings, or volumes.
+
+[daemon]
+# Directory scanned for convention-based assets and used for relative asset paths.
+assets_dir = "~/.local/share/honk/assets"
+# Leave empty to use $XDG_RUNTIME_DIR/honk.sock (fallback: /tmp/honk-<uid>.sock).
+socket_path = ""
+# Log verbosity: DEBUG, INFO, WARNING, ERROR
+log_level = "INFO"
+
+[video]
+device = "/dev/video10"
+# Optional physical webcam to pass through as the live background of Honk Virtual Camera.
+# Run `honk devices` to list cameras or `honk select` to pick interactively.
+# Leave empty to show idle_color / idle_image while idle.
+input_device = ""
+# V4L2 input format hint for physical camera: "auto" (prefers mjpeg when available), "mjpeg", "yuyv422"
+input_format = "auto"
+# How the physical camera feed is fitted to width x height: "cover" (crop), "contain" (letterbox), "stretch"
+input_fit_mode = "cover"
+width = 1280
+height = 720
+fps = 30
+# Pixel format written to v4l2loopback: "YUYV" (widest browser/app support) or "RGB24"
+pixel_format = "YUYV"
+# Background color shown while idle (and behind letterboxed/transparent images)
+idle_color = "#000000"
+# Optional idle background image (relative to assets_dir or absolute path)
+# idle_image = "idle.png"
+# How trigger images are fitted to the target canvas: "contain" (letterbox), "cover" (crop), "stretch"
+fit_mode = "contain"
+
+[audio]
+# PipeWire playback sink created by 99-honk-virtual-mic.conf (feeds honk_virtual_mic)
+target = "honk_audio_sink"
+# PipeWire virtual microphone source verified by `honk status`
+source = "honk_virtual_mic"
+# Optional physical PipeWire microphone source mixed into Honk Virtual Mic alongside sound effects.
+# Run `honk devices` to list microphones or `honk select` to pick interactively.
+# Leave empty for sound-effects-only mode.
+input_source = ""
+player = "pw-play"
+loopback_bin = "pw-loopback"
+# Low playback latency keeps audio start aligned with video frame 0
+latency_ms = 20
+default_volume = 1.0
+# Immediately stop any playing sound when another asset is triggered
+preempt = true
+# Decode formats not natively handled by pw-play (e.g. .m4a/.aac) via ffmpeg if installed
+allow_ffmpeg_fallback = true
+
+[fade]
+# Default fade duration in milliseconds (1000 ms = 1.0 second)
+duration_ms = 1000
+# Fade curve: "linear", "ease-out", or "ease-in-out"
+curve = "linear"
+# When false, audio finishes playing even after the visual fade returns to idle.
+# When true, audio stops immediately when the visual fade completes.
+audio_cut_on_fade = false
+
+# --- Explicit Asset Examples (optional) ---
+#
+# [assets.image1]
+# image = "image1.png"
+# audio = "image1.wav"
+# fade_duration_ms = 1000
+# fade_curve = "linear"
+# volume = 1.0
+# audio_cut_on_fade = false
+# fit_mode = "contain"
+#
+# [assets.alert]
+# image = "/absolute/path/to/alert.webp"
+# audio = "alert.mp3"
+# fade_duration_ms = 1500
+# fade_curve = "ease-out"
+# volume = 0.85
+# audio_cut_on_fade = true

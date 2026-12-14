@@ -1,0 +1,17 @@
+[Unit]
+Description=Honk Virtual Camera & Microphone Trigger Daemon
+Documentation=https://github.com/craig-rylance/honk
+After=pipewire.service wireplumber.service graphical-session.target
+Wants=pipewire.service wireplumber.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/honkd
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

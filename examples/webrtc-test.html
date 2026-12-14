@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Honk Virtual Camera &amp; Mic — Browser Test</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 2rem auto; max-width: 960px; padding: 0 1rem; background: #11151c; color: #e6edf3; }
+    h1 { margin-bottom: 0.25rem; }
+    p.sub { color: #9da7b3; margin-top: 0; }
+    .controls { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: end; margin: 1.25rem 0; }
+    label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.85rem; color: #9da7b3; }
+    select, button { padding: 0.5rem 0.75rem; border-radius: 6px; border: 1px solid #30363d; background: #161b22; color: #e6edf3; font-size: 0.9rem; }
+    button { cursor: pointer; background: #238636; border-color: #2ea043; font-weight: 600; }
+    button.stop { background: #da3633; border-color: #f85149; }
+    .stage { background: #000; border: 1px solid #30363d; border-radius: 10px; overflow: hidden; aspect-ratio: 16 / 9; display: flex; align-items: center; justify-content: center; }
+    video { width: 100%; height: 100%; object-fit: contain; }
+    .meter-wrap { margin-top: 1rem; padding: 0.75rem 1rem; background: #161b22; border: 1px solid #30363d; border-radius: 8px; }
+    .meter-bar { height: 18px; background: #0d1117; border-radius: 4px; overflow: hidden; margin-top: 0.4rem; }
+    .meter-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #2ea043, #f2cc60 70%, #f85149); transition: width 40ms linear; }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 1rem; font-size: 0.9rem; }
+    #status { color: #9da7b3; font-family: monospace; font-size: 0.85rem; margin-top: 0.75rem; }
+  </style>
+</head>
+<body>
+  <h1>Honk Virtual Camera &amp; Mic — Browser Validation</h1>
+  <p class="sub">Select <strong>Honk Virtual Camera</strong> and <strong>Honk Virtual Mic</strong>, click Start, then run <code>honk demo</code> in a terminal.</p>
+
+  <div class="controls">
+    <label>
+      Camera
+      <select id="videoSelect"></select>
+    </label>
+    <label>
+      Microphone
+      <select id="audioSelect"></select>
+    </label>
+    <label style="flex-direction:row;align-items:center;gap:0.4rem;padding-bottom:0.45rem;">
+      <input type="checkbox" id="monitorCheck"> Monitor mic on local speakers
+    </label>
+    <button id="startBtn">Start Preview</button>
+    <button id="stopBtn" class="stop" disabled>Stop</button>
+  </div>
+
+  <div class="stage">
+    <video id="preview" autoplay playsinline muted></video>
+  </div>
+
+  <div class="meter-wrap">
+    <div class="row">
+      <span><strong>Virtual Mic Level</strong> (verify deflection on trigger with zero speaker bleed when unchecked)</span>
+      <span id="peakLabel">Peak: 0%</span>
+    </div>
+    <div class="meter-bar"><div id="meterFill" class="meter-fill"></div></div>
+  </div>
+
+  <div id="status">Idle — click "Start Preview" to grant browser device permissions and auto-select Honk devices.</div>
+
+  <script>
+    const videoSelect = document.getElementById("videoSelect");
+    const audioSelect = document.getElementById("audioSelect");
+    const monitorCheck = document.getElementById("monitorCheck");
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const preview = document.getElementById("preview");
+    const meterFill = document.getElementById("meterFill");
+    const peakLabel = document.getElementById("peakLabel");
+    const statusEl = document.getElementById("status");
+
+    let stream = null;
+    let audioCtx = null;
+    let rafId = null;
+
+    async function refreshDevices() {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const prevV = videoSelect.value;
+      const prevA = audioSelect.value;
+      videoSelect.innerHTML = "";
+      audioSelect.innerHTML = "";
+
+      for (const d of devices) {
+        if (d.kind === "videoinput") {
+          const opt = new Option(d.label || `Camera (${d.deviceId.slice(0, 6)})`, d.deviceId);
+          videoSelect.add(opt);
+          if (!prevV && /honk/i.test(d.label)) videoSelect.value = d.deviceId;
+        } else if (d.kind === "audioinput") {
+          const opt = new Option(d.label || `Mic (${d.deviceId.slice(0, 6)})`, d.deviceId);
+          audioSelect.add(opt);
+          if (!prevA && /honk/i.test(d.label)) audioSelect.value = d.deviceId;
+        }
+      }
+      if (prevV) videoSelect.value = prevV;
+      if (prevA) audioSelect.value = prevA;
+    }
+
+    function stopStream() {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = null;
+      if (audioCtx) { audioCtx.close(); audioCtx = null; }
+      if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+      preview.srcObject = null;
+      meterFill.style.width = "0%";
+      peakLabel.textContent = "Peak: 0%";
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+      statusEl.textContent = "Stopped.";
+    }
+
+    async function startStream() {
+      stopStream();
+      try {
+        // First request permissions if labels are not yet populated.
+        if (!videoSelect.options.length || !videoSelect.options[0].text.includes("Honk")) {
+          const probe = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+          probe.getTracks().forEach(t => t.stop());
+          await refreshDevices();
+        }
+
+        const constraints = {
+          video: videoSelect.value ? { deviceId: { exact: videoSelect.value }, width: 1280, height: 720, frameRate: 30 } : true,
+          audio: audioSelect.value ? { deviceId: { exact: audioSelect.value }, echoCancellation: false, noiseSuppression: false, autoGainControl: false } : true,
+        };
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+        preview.srcObject = stream;
+        preview.muted = !monitorCheck.checked;
+
+        audioCtx = new AudioContext();
+        const src = audioCtx.createMediaStreamSource(stream);
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 1024;
+        src.connect(analyser);
+        const buf = new Float32Array(analyser.fftSize);
+
+        const tick = () => {
+          analyser.getFloatTimeDomainData(buf);
+          let peak = 0;
+          for (let i = 0; i < buf.length; i++) {
+            const v = Math.abs(buf[i]);
+            if (v > peak) peak = v;
+          }
+          const pct = Math.min(100, Math.round(peak * 100));
+          meterFill.style.width = `${pct}%`;
+          peakLabel.textContent = `Peak: ${pct}%`;
+          rafId = requestAnimationFrame(tick);
+        };
+        tick();
+
+        const vt = stream.getVideoTracks()[0];
+        const at = stream.getAudioTracks()[0];
+        const vs = vt ? vt.getSettings() : {};
+        statusEl.textContent = `Active — Video: ${vt?.label || "none"} (${vs.width}x${vs.height}@${Math.round(vs.frameRate || 0)}fps) | Audio: ${at?.label || "none"}`;
+        startBtn.disabled = true;
+        stopBtn.disabled = false;
+      } catch (err) {
+        statusEl.textContent = `Error: ${err.message}`;
+      }
+    }
+
+    monitorCheck.addEventListener("change", () => { preview.muted = !monitorCheck.checked; });
+    startBtn.addEventListener("click", startStream);
+    stopBtn.addEventListener("click", stopStream);
+    if (navigator.mediaDevices?.enumerateDevices) refreshDevices();
+  </script>
+</body>
+</html>

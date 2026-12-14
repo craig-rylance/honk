@@ -1,0 +1,4 @@
+# Optional udev rule granting RW access to /dev/video10 for the video group
+# and the active local desktop session (via systemd-logind uaccess).
+# Install to: /etc/udev/rules.d/99-honk-v4l2.rules
+SUBSYSTEM=="video4linux", KERNEL=="video10", GROUP="video", MODE="0660", TAG+="uaccess"
