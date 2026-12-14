@@ -19,6 +19,7 @@ import numpy as np
 
 from honk.config import VideoConfig
 from honk.v4l2 import (
+    DeviceConsumerWatcher,
     PIXEL_FORMAT_FOURCC,
     V4L2_BUF_TYPE_VIDEO_CAPTURE,
     V4L2_BUF_TYPE_VIDEO_OUTPUT,
@@ -625,6 +626,35 @@ class V4L2OutputDevice:
             raise VideoDeviceError("V4L2 output device is closed")
         _write_all(self._fd, frame)
 
+    def inspect(self) -> dict[str, Any]:
+        """Inspect capabilities via the existing open fd (avoids triggering inotify IN_OPEN)."""
+        info: dict[str, Any] = {
+            "device": self.config.device,
+            "exists": True,
+            "readable": True,
+            "writable": True,
+            "is_char_device": True,
+            "driver": None,
+            "card": None,
+            "supports_output": None,
+            "supports_capture": None,
+            "ok": self._fd is not None,
+        }
+        if self._fd is None:
+            info["error"] = "device closed"
+            return info
+        try:
+            cap = V4L2Capability()
+            fcntl.ioctl(self._fd, VIDIOC_QUERYCAP, cap)
+            info["driver"] = cap.driver.decode("utf-8", errors="replace").rstrip("\x00")
+            info["card"] = cap.card.decode("utf-8", errors="replace").rstrip("\x00")
+            caps = cap.device_caps or cap.capabilities
+            info["supports_output"] = bool(caps & V4L2_CAP_VIDEO_OUTPUT)
+            info["supports_capture"] = bool(caps & V4L2_CAP_VIDEO_CAPTURE)
+        except OSError as exc:
+            info["error"] = str(exc)
+        return info
+
     def close(self) -> None:
         if self._fd is not None:
             try:
@@ -704,6 +734,7 @@ def inspect_video_device(device_path: str) -> dict[str, Any]:
         "driver": None,
         "card": None,
         "supports_output": None,
+        "supports_capture": None,
         "ok": False,
     }
     if device_path in ("null", "/dev/null") or device_path.startswith("file:"):
@@ -738,15 +769,21 @@ def inspect_video_device(device_path: str) -> dict[str, Any]:
                 info["card"] = cap.card.decode("utf-8", errors="replace").rstrip("\x00")
                 caps = cap.device_caps or cap.capabilities
                 info["supports_output"] = bool(caps & V4L2_CAP_VIDEO_OUTPUT)
+                info["supports_capture"] = bool(caps & V4L2_CAP_VIDEO_CAPTURE)
             finally:
                 os.close(fd)
         except OSError as exc:
             info["error"] = str(exc)
 
+    # With exclusive_caps=1, v4l2loopback flips from VIDEO_OUTPUT to VIDEO_CAPTURE
+    # as soon as honkd opens the device as a producer so browsers enumerate it.
+    is_loopback = (info["driver"] or "").lower() == "v4l2 loopback"
+    if is_loopback:
+        caps_ok = bool(info["supports_output"] or info["supports_capture"])
+    else:
+        caps_ok = info["supports_output"] is not False
+
     info["ok"] = bool(
-        info["exists"]
-        and info["is_char_device"]
-        and info["writable"]
-        and (info["supports_output"] is not False)
+        info["exists"] and info["is_char_device"] and info["writable"] and caps_ok
     )
     return info

@@ -25,26 +25,26 @@ NATIVE_PW_PLAY_EXTENSIONS = frozenset(
 @dataclass
 class _ActivePlayback:
     procs: list[subprocess.Popen[bytes]]
-    pgid: int | None
+    pgids: list[int]
     audio_path: Path
 
     def is_running(self) -> bool:
         return any(p.poll() is None for p in self.procs)
 
     def terminate(self, timeout: float = 0.15) -> None:
-        if self.pgid is not None:
+        for pgid in self.pgids:
             try:
-                os.killpg(self.pgid, signal.SIGTERM)
+                os.killpg(pgid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
             except PermissionError:
-                for p in self.procs:
-                    if p.poll() is None:
-                        p.terminate()
-        else:
-            for p in self.procs:
-                if p.poll() is None:
+                pass
+        for p in self.procs:
+            if p.poll() is None:
+                try:
                     p.terminate()
+                except OSError:
+                    pass
 
         for p in self.procs:
             if p.poll() is None:
@@ -54,18 +54,19 @@ class _ActivePlayback:
                     pass
 
         if self.is_running():
-            if self.pgid is not None:
+            for pgid in self.pgids:
                 try:
-                    os.killpg(self.pgid, signal.SIGKILL)
+                    os.killpg(pgid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 except PermissionError:
-                    for p in self.procs:
-                        if p.poll() is None:
-                            p.kill()
+                    pass
             for p in self.procs:
                 if p.poll() is None:
-                    p.kill()
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
                     try:
                         p.wait(timeout=0.1)
                     except subprocess.TimeoutExpired:
@@ -73,7 +74,7 @@ class _ActivePlayback:
 
 
 class AudioEngine:
-    """Dispatches audio clips exclusively to the configured PipeWire target node."""
+    """Dispatches triggered clips to Honk's virtual mic sink and (optionally) default speakers."""
 
     def __init__(self, config: AudioConfig) -> None:
         self.config = config
@@ -82,23 +83,41 @@ class AudioEngine:
     def update_config(self, config: AudioConfig) -> None:
         self.config = config
 
-    def _build_pw_play_args(self, volume: float, *, raw: bool = False) -> list[str]:
-        # node.dont-reconnect = true prevents WirePlumber from silently falling back
-        # to default desktop speakers if the configured target node is unavailable.
+    def _build_pw_play_args(
+        self,
+        volume: float,
+        *,
+        target: str | None,
+        strict_target: bool = True,
+        raw: bool = False,
+    ) -> list[str]:
         args = [
             self.config.player,
-            f"--target={self.config.target}",
             f"--latency={self.config.latency_ms}ms",
             f"--volume={volume:.4f}",
-            "-P",
-            "{ node.dont-reconnect = true }",
         ]
+        if target:
+            args.append(f"--target={target}")
+            if strict_target:
+                # node.dont-reconnect = true prevents WirePlumber from silently falling back
+                # to default desktop speakers if the explicit target node is unavailable.
+                args.extend(["-P", "{ node.dont-reconnect = true }"])
         if raw:
             args.extend(["--rate=48000", "--channels=2", "--format=s16", "-"])
         return args
 
+    def _playback_routes(self, volume: float) -> list[tuple[str | None, bool, float]]:
+        routes: list[tuple[str | None, bool, float]] = [
+            (self.config.target, True, volume),
+        ]
+        if self.config.monitor:
+            mon_vol = volume if self.config.monitor_volume is None else self.config.monitor_volume
+            mon_target = self.config.monitor_target
+            routes.append((mon_target, bool(mon_target), mon_vol))
+        return routes
+
     def play(self, audio_path: Path, volume: float | None = None) -> bool:
-        """Start playing `audio_path` through the virtual mic target sink."""
+        """Start playing `audio_path` to the virtual mic sink (and default output if monitor=True)."""
         self.poll()
         if self.config.preempt:
             self.stop()
@@ -111,18 +130,50 @@ class AudioEngine:
 
         suffix = audio_path.suffix.lower()
         use_native = suffix in NATIVE_PW_PLAY_EXTENSIONS
+        ffmpeg_bin: str | None = None
 
         if not use_native and self.config.allow_ffmpeg_fallback:
             ffmpeg_bin = shutil.which("ffmpeg")
-            if ffmpeg_bin is not None:
-                return self._spawn_ffmpeg_pipeline(ffmpeg_bin, audio_path, vol)
-            logger.warning(
-                "ffmpeg not available for %s; attempting direct %s playback",
-                audio_path.name,
-                self.config.player,
-            )
+            if ffmpeg_bin is None:
+                logger.warning(
+                    "ffmpeg not available for %s; attempting direct %s playback",
+                    audio_path.name,
+                    self.config.player,
+                )
 
-        cmd = self._build_pw_play_args(vol, raw=False) + [str(audio_path)]
+        procs: list[subprocess.Popen[bytes]] = []
+        pgids: list[int] = []
+        for target, strict, route_vol in self._playback_routes(vol):
+            if ffmpeg_bin is not None:
+                spawned = self._spawn_single_ffmpeg_pipeline(
+                    ffmpeg_bin, audio_path, route_vol, target=target, strict_target=strict
+                )
+            else:
+                spawned = self._spawn_single_native(
+                    audio_path, route_vol, target=target, strict_target=strict
+                )
+            if spawned is not None:
+                s_procs, s_pgid = spawned
+                procs.extend(s_procs)
+                pgids.append(s_pgid)
+
+        if not procs:
+            return False
+
+        self._active.append(_ActivePlayback(procs=procs, pgids=pgids, audio_path=audio_path))
+        return True
+
+    def _spawn_single_native(
+        self,
+        audio_path: Path,
+        volume: float,
+        *,
+        target: str | None,
+        strict_target: bool,
+    ) -> tuple[list[subprocess.Popen[bytes]], int] | None:
+        cmd = self._build_pw_play_args(
+            volume, target=target, strict_target=strict_target, raw=False
+        ) + [str(audio_path)]
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -132,13 +183,25 @@ class AudioEngine:
                 start_new_session=True,
             )
         except OSError as exc:
-            logger.error("Failed to spawn %s for %s: %s", self.config.player, audio_path, exc)
-            return False
+            logger.error(
+                "Failed to spawn %s (target=%s) for %s: %s",
+                self.config.player,
+                target or "default",
+                audio_path,
+                exc,
+            )
+            return None
+        return [proc], proc.pid
 
-        self._active.append(_ActivePlayback(procs=[proc], pgid=proc.pid, audio_path=audio_path))
-        return True
-
-    def _spawn_ffmpeg_pipeline(self, ffmpeg_bin: str, audio_path: Path, volume: float) -> bool:
+    def _spawn_single_ffmpeg_pipeline(
+        self,
+        ffmpeg_bin: str,
+        audio_path: Path,
+        volume: float,
+        *,
+        target: str | None,
+        strict_target: bool,
+    ) -> tuple[list[subprocess.Popen[bytes]], int] | None:
         ffmpeg_cmd = [
             ffmpeg_bin,
             "-nostdin",
@@ -156,7 +219,9 @@ class AudioEngine:
             "2",
             "pipe:1",
         ]
-        play_cmd = self._build_pw_play_args(volume, raw=True)
+        play_cmd = self._build_pw_play_args(
+            volume, target=target, strict_target=strict_target, raw=True
+        )
         try:
             ff_proc = subprocess.Popen(
                 ffmpeg_cmd,
@@ -168,7 +233,10 @@ class AudioEngine:
             pgid = ff_proc.pid
 
             def _join_pgid() -> None:
-                os.setpgid(0, pgid)
+                try:
+                    os.setpgid(0, pgid)
+                except OSError:
+                    pass
 
             play_proc = subprocess.Popen(
                 play_cmd,
@@ -180,13 +248,14 @@ class AudioEngine:
             if ff_proc.stdout is not None:
                 ff_proc.stdout.close()
         except OSError as exc:
-            logger.error("Failed to start ffmpeg->%s pipeline: %s", self.config.player, exc)
-            return False
-
-        self._active.append(
-            _ActivePlayback(procs=[ff_proc, play_proc], pgid=pgid, audio_path=audio_path)
-        )
-        return True
+            logger.error(
+                "Failed to start ffmpeg->%s (target=%s): %s",
+                self.config.player,
+                target or "default",
+                exc,
+            )
+            return None
+        return [ff_proc, play_proc], pgid
 
     def stop(self) -> None:
         """Immediately terminate all active audio playback processes."""
@@ -358,6 +427,8 @@ def check_pipewire_status(config: AudioConfig) -> dict[str, Any]:
         "target_sink_present": False,
         "source_mic": config.source,
         "source_mic_present": False,
+        "monitor": config.monitor,
+        "monitor_target": config.monitor_target or "default",
         "input_source": config.input_source,
         "input_source_present": None,
         "pipewire_reachable": False,

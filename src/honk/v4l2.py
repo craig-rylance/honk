@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ctypes
 import fcntl
+import glob
 import os
 import stat
+import struct
 from pathlib import Path
 from typing import Any
 
@@ -210,3 +212,210 @@ def query_v4l2_device(device_path: str) -> dict[str, Any] | None:
         return None
     finally:
         os.close(fd)
+
+
+# Linux inotify constants (<sys/inotify.h>)
+_IN_NONBLOCK = 0o0004000
+_IN_CLOEXEC = 0o2000000
+_IN_CLOSE_WRITE = 0x00000008
+_IN_CLOSE_NOWRITE = 0x00000010
+_IN_OPEN = 0x00000020
+_IN_Q_OVERFLOW = 0x00004000
+_IN_CLOSE = _IN_CLOSE_WRITE | _IN_CLOSE_NOWRITE
+_INOTIFY_EVENT_STRUCT = struct.Struct("iIII")
+
+
+def count_external_openers(device_path: str) -> int:
+    """Count distinct non-self processes currently holding `device_path` open (best effort)."""
+    try:
+        target = str(Path(device_path).resolve())
+    except OSError:
+        target = device_path
+    my_pid = os.getpid()
+    my_uid = os.getuid()
+    count = 0
+    for pid_dir in glob.glob("/proc/[0-9]*"):
+        try:
+            pid = int(os.path.basename(pid_dir))
+        except ValueError:
+            continue
+        if pid == my_pid:
+            continue
+        try:
+            if os.stat(pid_dir).st_uid != my_uid:
+                continue
+            fd_dir = f"{pid_dir}/fd"
+            for fd_name in os.listdir(fd_dir):
+                try:
+                    if os.readlink(f"{fd_dir}/{fd_name}") == target:
+                        count += 1
+                        break
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    return count
+
+
+class DeviceConsumerWatcher:
+    """Watches a V4L2 device node via Linux inotify to detect active external consumers.
+
+    Linux VFS fires IN_OPEN once per open() and IN_CLOSE_* once when the final fd for
+    that open file description closes (including across dup/fork/fd-passing and SIGKILL),
+    and works across confined Snap/Flatpak/AppArmor browser processes.
+    """
+
+    def __init__(
+        self,
+        device_path: str,
+        *,
+        open_debounce_s: float = 0.12,
+        close_grace_s: float = 1.0,
+    ) -> None:
+        self.device_path = device_path
+        self._open_debounce_s = max(0.0, open_debounce_s)
+        self._close_grace_s = max(0.0, close_grace_s)
+        self._ifd: int | None = None
+        self._wd: int = -1
+        self._open_count: int = 0
+        self._opened_since: float | None = None
+        self._closed_since: float | None = None
+        self._active: bool = False
+
+        self._setup_watch()
+
+    def _setup_watch(self) -> None:
+        raw_path = self.device_path
+        if raw_path in ("null", "/dev/null"):
+            return
+        if raw_path.startswith("file:"):
+            raw_path = raw_path[5:]
+        if not os.path.exists(raw_path):
+            return
+
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            ifd = int(libc.inotify_init1(_IN_NONBLOCK | _IN_CLOEXEC))
+            if ifd < 0:
+                return
+            wd = int(
+                libc.inotify_add_watch(
+                    ifd,
+                    os.fsencode(raw_path),
+                    _IN_OPEN | _IN_CLOSE,
+                )
+            )
+            if wd < 0:
+                os.close(ifd)
+                return
+        except OSError:
+            return
+
+        self._ifd = ifd
+        self._wd = wd
+        # Seed count if a browser/app already had the virtual camera open before honkd started.
+        existing = count_external_openers(raw_path)
+        if existing > 0:
+            self._open_count = existing
+            self._active = True
+
+    @property
+    def enabled(self) -> bool:
+        return self._ifd is not None
+
+    @property
+    def consumer_count(self) -> int:
+        return self._open_count
+
+    @property
+    def is_active(self) -> bool:
+        return self._active
+
+    def fileno(self) -> int:
+        if self._ifd is None:
+            raise ValueError("DeviceConsumerWatcher is not active")
+        return self._ifd
+
+    def drain(self, now: float) -> None:
+        """Consume all queued inotify open/close events without blocking."""
+        if self._ifd is None:
+            return
+        overflow = False
+        while True:
+            try:
+                data = os.read(self._ifd, 4096)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            if not data:
+                break
+            offset = 0
+            total = len(data)
+            while offset + _INOTIFY_EVENT_STRUCT.size <= total:
+                _wd, mask, _cookie, name_len = _INOTIFY_EVENT_STRUCT.unpack_from(data, offset)
+                offset += _INOTIFY_EVENT_STRUCT.size + name_len
+                if mask & _IN_Q_OVERFLOW:
+                    overflow = True
+                    continue
+                if mask & _IN_OPEN:
+                    if self._open_count == 0:
+                        self._opened_since = now
+                    self._open_count += 1
+                    self._closed_since = None
+                if mask & _IN_CLOSE:
+                    self._open_count = max(0, self._open_count - 1)
+                    if self._open_count == 0:
+                        self._opened_since = None
+                        if self._active:
+                            self._closed_since = now
+
+        if overflow:
+            raw_path = (
+                self.device_path[5:] if self.device_path.startswith("file:") else self.device_path
+            )
+            self._open_count = count_external_openers(raw_path)
+            if self._open_count > 0:
+                self._closed_since = None
+                if not self._active and self._opened_since is None:
+                    self._opened_since = now
+            else:
+                self._opened_since = None
+                if self._active and self._closed_since is None:
+                    self._closed_since = now
+
+    def evaluate(self, now: float) -> bool:
+        """Return True if the physical camera should currently be active."""
+        if not self.enabled:
+            return True
+
+        if self._open_count > 0:
+            if self._active:
+                return True
+            if self._opened_since is None:
+                self._opened_since = now
+            if (now - self._opened_since) >= self._open_debounce_s:
+                self._active = True
+                return True
+            return False
+
+        # No external consumers currently hold the virtual device open.
+        if not self._active:
+            return False
+        if self._closed_since is None:
+            self._closed_since = now
+            return True
+        if (now - self._closed_since) >= self._close_grace_s:
+            self._active = False
+            self._closed_since = None
+            return False
+        return True
+
+    def close(self) -> None:
+        if self._ifd is not None:
+            try:
+                os.close(self._ifd)
+            finally:
+                self._ifd = None
+                self._wd = -1
+

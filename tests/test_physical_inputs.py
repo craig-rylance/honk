@@ -22,6 +22,7 @@ from honk.cli import _pick_auto_camera, main as cli_main
 from honk.config import ConfigError, load_config, parse_config_dict
 from honk.daemon import HonkDaemon
 from honk.devices import AudioInputDevice, VideoInputDevice, save_input_selections
+from honk.v4l2 import DeviceConsumerWatcher
 from honk.video import FrameCompositor, encode_rgb_frame, yuyv_to_rgb
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -425,6 +426,104 @@ duration_ms = 400
             finally:
                 daemon.stop()
                 thread.join(timeout=4.0)
+                self.assertFalse(thread.is_alive())
+
+    @unittest.skipUnless(shutil.which("ffmpeg") is not None, "ffmpeg required")
+    def test_on_demand_camera_activates_only_while_consumer_holds_device_open(self) -> None:
+        w, h = 160, 90
+        with tempfile.TemporaryDirectory(prefix="honk-ondemand-") as tmp:
+            tmp_path = Path(tmp)
+            assets_dir = tmp_path / "assets"
+            assets_dir.mkdir()
+            sock_path = str(tmp_path / "honk.sock")
+            virt_node = tmp_path / "fake_video10"
+            virt_node.write_bytes(b"")
+            cfg_path = tmp_path / "config.toml"
+
+            cfg_path.write_text(
+                f"""
+[daemon]
+assets_dir = "{assets_dir}"
+socket_path = "{sock_path}"
+
+[video]
+device = "file:{virt_node}"
+input_device = "lavfi:color=c=0x00d040:s={w}x{h}:r=30"
+input_mode = "on-demand"
+width = {w}
+height = {h}
+fps = 30
+pixel_format = "YUYV"
+idle_color = "#000000"
+""",
+                encoding="utf-8",
+            )
+
+            cfg = load_config(cfg_path, require_exists=True)
+            sink = _MemorySink()
+            watcher = DeviceConsumerWatcher(
+                str(virt_node), open_debounce_s=0.10, close_grace_s=0.25
+            )
+            daemon = HonkDaemon(
+                cfg,
+                frame_sink=sink,
+                audio_engine=_NoopAudio(),
+                audio_passthrough=_NoopPassthrough(),
+                consumer_watcher=watcher,
+                config_explicit=True,
+            )
+            thread = threading.Thread(target=daemon.run, daemon=True)
+            thread.start()
+            consumer_fd: int | None = None
+            try:
+                # 1. With NO consumer open, physical camera stays in standby (closed -> LED OFF).
+                time.sleep(0.20)
+                self.assertIsNone(daemon.video_input)
+                st_idle = daemon.build_status()
+                self.assertEqual(st_idle["video"]["input_state"], "standby")
+                self.assertEqual(st_idle["video"]["consumers"], 0)
+
+                # 2. A brief 10ms probe (like v4l2-ctl --list-devices) must NOT wake the camera!
+                probe_fd = os.open(str(virt_node), os.O_RDONLY)
+                time.sleep(0.01)
+                os.close(probe_fd)
+                time.sleep(0.20)
+                self.assertIsNone(daemon.video_input, "Brief probe unexpectedly woke physical camera")
+
+                # 3. A real consumer opens the virtual camera and keeps it open -> camera activates!
+                consumer_fd = os.open(str(virt_node), os.O_RDONLY)
+                deadline = time.monotonic() + 4.0
+                got_green = False
+                while time.monotonic() < deadline:
+                    raw = sink.latest()
+                    if raw is not None:
+                        rgb = yuyv_to_rgb(np.frombuffer(raw, dtype=np.uint8), w, h)
+                        if float(rgb[:, :, 1].mean()) > 170.0:
+                            got_green = True
+                            break
+                    time.sleep(0.03)
+                self.assertTrue(got_green, "Physical camera did not activate for active consumer")
+                st_live = daemon.build_status()
+                self.assertEqual(st_live["video"]["input_state"], "live")
+                self.assertEqual(st_live["video"]["consumers"], 1)
+
+                # 4. Consumer closes -> after close_grace_s, physical camera closes (LED OFF) & idle resumes!
+                os.close(consumer_fd)
+                consumer_fd = None
+                deadline_off = time.monotonic() + 3.0
+                while daemon.video_input is not None and time.monotonic() < deadline_off:
+                    time.sleep(0.03)
+                self.assertIsNone(daemon.video_input, "Physical camera did not close after consumer exited")
+                time.sleep(0.10)
+                rgb_after = yuyv_to_rgb(np.frombuffer(sink.latest(), dtype=np.uint8), w, h)
+                self.assertLess(float(rgb_after.mean()), 3.0)
+                self.assertEqual(daemon.build_status()["video"]["input_state"], "standby")
+            finally:
+                if consumer_fd is not None:
+                    os.close(consumer_fd)
+                daemon.stop()
+                thread.join(timeout=4.0)
+                watcher.close()
                 self.assertFalse(thread.is_alive())
 
 

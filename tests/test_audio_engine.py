@@ -14,7 +14,7 @@ from honk.config import AudioConfig
 
 
 class TestAudioEngine(unittest.TestCase):
-    def test_play_passes_strict_target_args_and_preempts_cleanly(self) -> None:
+    def test_play_monitors_default_output_by_default_and_preempts_both_streams(self) -> None:
         with tempfile.TemporaryDirectory(prefix="honk-aud-test-") as tmp:
             tmp_path = Path(tmp)
             args_log = tmp_path / "args.log"
@@ -36,6 +36,8 @@ sleep 10
             cfg = AudioConfig(
                 target="honk_audio_sink",
                 source="honk_virtual_mic",
+                monitor=True,
+                monitor_volume=0.6,
                 player=str(fake_player),
                 latency_ms=20,
                 default_volume=0.8,
@@ -45,40 +47,84 @@ sleep 10
             try:
                 self.assertTrue(engine.play(wav1))
                 self.assertEqual(engine.active_count, 1)
-                first_pid = engine._active[0].procs[0].pid
+                first_pids = [p.pid for p in engine._active[0].procs]
+                self.assertEqual(len(first_pids), 2)
 
-                # Wait briefly for fake player to log its args.
                 deadline = time.monotonic() + 2.0
-                while not args_log.exists() and time.monotonic() < deadline:
+                while (
+                    not args_log.exists() or len(args_log.read_text().splitlines()) < 2
+                ) and time.monotonic() < deadline:
                     time.sleep(0.01)
 
-                # Preempt with wav2 at custom volume.
+                # Preempt with wav2 at custom volume -> BOTH first pids must be terminated.
                 self.assertTrue(engine.play(wav2, volume=0.5))
                 self.assertEqual(engine.active_count, 1)
-                second_pid = engine._active[0].procs[0].pid
-                self.assertNotEqual(first_pid, second_pid)
-
-                # First process must already be terminated & reaped.
-                with self.assertRaises(ProcessLookupError):
-                    os.kill(first_pid, 0)
+                second_pids = [p.pid for p in engine._active[0].procs]
+                self.assertEqual(len(second_pids), 2)
+                for pid in first_pids:
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
 
                 deadline = time.monotonic() + 2.0
-                while len(args_log.read_text().splitlines()) < 2 and time.monotonic() < deadline:
+                while len(args_log.read_text().splitlines()) < 4 and time.monotonic() < deadline:
                     time.sleep(0.01)
 
                 lines = args_log.read_text().splitlines()
-                self.assertEqual(len(lines), 2)
-                self.assertIn("--target=honk_audio_sink", lines[0])
-                self.assertIn("--latency=20ms", lines[0])
-                self.assertIn("--volume=0.8000", lines[0])
-                self.assertIn("node.dont-reconnect = true", lines[0])
-                self.assertIn(str(wav1), lines[0])
+                self.assertEqual(len(lines), 4)
 
-                self.assertIn("--volume=0.5000", lines[1])
-                self.assertIn(str(wav2), lines[1])
+                # First trigger: one strict virtual-mic route + one default-output monitor route.
+                wav1_lines = [l for l in lines[:2]]
+                mic_line = next(l for l in wav1_lines if "--target=honk_audio_sink" in l)
+                mon_line = next(l for l in wav1_lines if "--target=" not in l)
+                self.assertIn("--volume=0.8000", mic_line)
+                self.assertIn("node.dont-reconnect = true", mic_line)
+                self.assertIn("--volume=0.6000", mon_line)
+                self.assertIn(str(wav1), mic_line)
+                self.assertIn(str(wav1), mon_line)
+
+                # Second trigger: custom volume on mic route, monitor_volume on monitor route.
+                wav2_mic = next(l for l in lines[2:] if "--target=honk_audio_sink" in l)
+                self.assertIn("--volume=0.5000", wav2_mic)
+                self.assertIn(str(wav2), wav2_mic)
             finally:
                 engine.stop()
                 self.assertEqual(engine.active_count, 0)
+
+    def test_play_with_monitor_disabled_targets_only_virtual_mic_sink(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="honk-aud-nomon-") as tmp:
+            tmp_path = Path(tmp)
+            args_log = tmp_path / "args.log"
+            fake_player = tmp_path / "fake-pw-play"
+            fake_player.write_text(
+                f"""#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "{args_log}"
+sleep 10
+""",
+                encoding="utf-8",
+            )
+            fake_player.chmod(fake_player.stat().st_mode | stat.S_IXUSR)
+            wav = tmp_path / "only.wav"
+            wav.write_bytes(b"RIFF")
+
+            cfg = AudioConfig(
+                target="honk_audio_sink",
+                source="honk_virtual_mic",
+                monitor=False,
+                player=str(fake_player),
+            )
+            engine = AudioEngine(cfg)
+            try:
+                self.assertTrue(engine.play(wav))
+                self.assertEqual(len(engine._active[0].procs), 1)
+                deadline = time.monotonic() + 2.0
+                while not args_log.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                lines = args_log.read_text().splitlines()
+                self.assertEqual(len(lines), 1)
+                self.assertIn("--target=honk_audio_sink", lines[0])
+                self.assertIn("node.dont-reconnect = true", lines[0])
+            finally:
+                engine.stop()
 
 
 if __name__ == "__main__":

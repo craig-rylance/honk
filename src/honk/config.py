@@ -13,6 +13,7 @@ from honk.protocol import default_socket_path
 
 VALID_PIXEL_FORMATS = ("YUYV", "RGB24")
 VALID_FIT_MODES = ("contain", "cover", "stretch")
+VALID_INPUT_MODES = ("on-demand", "always")
 VALID_FADE_CURVES = ("linear", "ease-out", "ease-in-out")
 ASSET_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 HEX_COLOR_RE = re.compile(r"^#?([0-9A-Fa-f]{6})$")
@@ -63,6 +64,7 @@ def parse_hex_color(value: str) -> tuple[int, int, int]:
 class VideoConfig:
     device: str = "/dev/video10"
     input_device: str | None = None
+    input_mode: str = "on-demand"
     input_format: str = "auto"
     input_fit_mode: str = "cover"
     width: int = 1280
@@ -83,6 +85,9 @@ class AudioConfig:
     target: str = "honk_audio_sink"
     source: str = "honk_virtual_mic"
     input_source: str | None = None
+    monitor: bool = True
+    monitor_target: str | None = None
+    monitor_volume: float | None = None
     player: str = "pw-play"
     loopback_bin: str = "pw-loopback"
     latency_ms: int = 20
@@ -230,6 +235,9 @@ def parse_config_dict(data: dict[str, Any], config_path: Path | None = None) -> 
             raise ConfigError(
                 f"video.input_device ({input_device}) cannot be the same device as video.device ({device})"
             )
+    input_mode = _expect_choice(
+        raw_video.get("input_mode", "on-demand"), "video.input_mode", VALID_INPUT_MODES
+    )
     input_format = (
         _expect_str(raw_video.get("input_format", "auto"), "video.input_format").strip().lower()
         or "auto"
@@ -257,6 +265,7 @@ def parse_config_dict(data: dict[str, Any], config_path: Path | None = None) -> 
     video_cfg = VideoConfig(
         device=device,
         input_device=input_device,
+        input_mode=input_mode,
         input_format=input_format,
         input_fit_mode=input_fit_mode,
         width=width,
@@ -284,10 +293,30 @@ def parse_config_dict(data: dict[str, Any], config_path: Path | None = None) -> 
         raise ConfigError(
             f"audio.input_source ({input_source!r}) cannot point to Honk's own virtual mic or sink monitor"
         )
+    monitor = _expect_bool(raw_audio.get("monitor", True), "audio.monitor")
+    raw_monitor_target = raw_audio.get("monitor_target")
+    monitor_target: str | None = None
+    if raw_monitor_target is not None:
+        cleaned_mon = _expect_str(raw_monitor_target, "audio.monitor_target").strip()
+        if cleaned_mon and cleaned_mon.lower() not in ("default", "auto", "none"):
+            monitor_target = cleaned_mon
+    if monitor_target is not None and monitor_target == audio_target:
+        raise ConfigError(
+            f"audio.monitor_target ({monitor_target!r}) cannot be the same as audio.target ({audio_target!r})"
+        )
+    raw_monitor_volume = raw_audio.get("monitor_volume")
+    monitor_volume: float | None = None
+    if raw_monitor_volume is not None:
+        monitor_volume = _expect_float(
+            raw_monitor_volume, "audio.monitor_volume", minimum=0.0, maximum=2.0
+        )
     audio_cfg = AudioConfig(
         target=audio_target,
         source=audio_source,
         input_source=input_source,
+        monitor=monitor,
+        monitor_target=monitor_target,
+        monitor_volume=monitor_volume,
         player=_expect_str(raw_audio.get("player", "pw-play"), "audio.player").strip(),
         loopback_bin=_expect_str(
             raw_audio.get("loopback_bin", "pw-loopback"), "audio.loopback_bin"

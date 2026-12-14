@@ -5,7 +5,7 @@
 When triggered via the CLI (`honk <asset_name>`) or a mapped keyboard shortcut / macro pad button, `honkd`:
 
 1. Continuously passes through your chosen **physical webcam** (or a static `idle_color` / `idle_image` when none is selected) to `/dev/video10`, and on trigger immediately overlays the asset's image at **100% opacity** and smoothly alpha-fades it back to the live camera (or idle frame) over **1.0 second**.
-2. Continuously mixes your chosen **physical microphone** (optional) and simultaneously plays the paired audio clip exclusively into **Honk Virtual Mic** with **zero bleed** into your default desktop speakers.
+2. Continuously mixes your chosen **physical microphone** (optional) into **Honk Virtual Mic** (with zero voice echo to your speakers) and simultaneously plays the paired sound effect on **both** **Honk Virtual Mic** and your **default sound output** so you hear it too (configurable via `audio.monitor`).
 3. Immediately preempts any in-progress fade and sound effect if you trigger another asset mid-fade.
 
 ---
@@ -27,8 +27,10 @@ When triggered via the CLI (`honk <asset_name>`) or a mapped keyboard shortcut /
 | Physical Webcam (/dev/video0)   | ------------> |  Video Engine (Continuous 30fps)|   |  Audio Engine + Mic Passthrough |
 | via ffmpeg low-latency capture  |               |  - Live camera or idle frame    |   |  - pw-play (sound effects)      |
 +---------------------------------+               |  - t=0.0s: 100% opacity overlay |   |  - pw-loopback (physical mic)   |
-                                                  |  - t=0.0->1.0s: alpha fade-out  |   |  - Both target honk_audio_sink  |
-                                                  +----------------+----------------+   +----------------+----------------+
+                                                  |  - t=0.0->1.0s: alpha fade-out  |   |  - pw-play -> honk_audio_sink   |
+                                                  +----------------+----------------+   |             + default output    |
+                                                                   |                    |  - pw-loopback -> honk_audio_sink|
+                                                                   |                    +----------------+----------------+
                                                                    |                                     |
                                                                    v                                     v
                                                   +---------------------------------+   +---------------------------------+
@@ -228,6 +230,7 @@ Drop matching image and audio files into `~/.local/share/honk/assets/`:
 [video]
 device = "/dev/video10"
 input_device = ""           # optional physical camera (e.g. "/dev/v4l/by-id/..." or "/dev/video0")
+input_mode = "on-demand"    # "on-demand" (LED off when unused) or "always"
 input_format = "auto"       # "auto", "mjpeg", or "yuyv422"
 input_fit_mode = "cover"    # "cover", "contain", or "stretch"
 width = 1280
@@ -242,6 +245,9 @@ fit_mode = "contain"        # "contain" (letterbox), "cover" (crop), "stretch"
 target = "honk_audio_sink"
 source = "honk_virtual_mic"
 input_source = ""           # optional physical PipeWire mic mixed into Honk Virtual Mic
+monitor = true              # also play triggered sounds on your default sound output
+# monitor_target = ""       # optional explicit sink for local monitoring (default = system default)
+# monitor_volume = 0.8      # optional separate volume for local speakers
 latency_ms = 20
 default_volume = 1.0
 preempt = true
@@ -322,9 +328,10 @@ honk select --camera auto --mic auto
 honk select --camera none --mic none
 ```
 
+- **On-demand camera privacy (LED off when idle):** By default (`video.input_mode = "on-demand"`), `honkd` watches `/dev/video10` via Linux `inotify` and **only opens your physical webcam while a browser or app is actively using Honk Virtual Camera**. Once you close the browser/call, `honkd` closes the physical camera ~1 second later so your webcam indicator light turns off while keeping `/dev/video10` ready for the next call. (Set `input_mode = "always"` in `config.toml` if you prefer keeping the webcam warm continuously.)
 - **Transparent PNG overlays:** Images with transparency (such as `demo.png`) composite directly over your live webcam feed, keeping your live video visible around the graphic while it fades out.
 - **Unplug/reconnect resilience:** If a USB webcam or mic is temporarily busy or unplugged, `honkd` falls back cleanly to `idle_color`/`idle_image` without dropping `/dev/video10` and reconnects automatically.
-- **Loopback safety:** `honk` prevents selecting `/dev/video10`, `honk_virtual_mic`, or `honk_audio_sink.monitor` as inputs, and runs `pw-loopback` with `node.dont-reconnect=true` so audio never leaks to desktop speakers.
+- **Loopback & echo safety:** `honk` prevents selecting `/dev/video10`, `honk_virtual_mic`, or `honk_audio_sink.monitor` as inputs, and runs `pw-loopback` with `node.dont-reconnect=true` so your physical microphone never echoes to your desktop speakers (only triggered sound effects are monitored locally when `audio.monitor = true`).
 
 ---
 
@@ -387,7 +394,7 @@ Because `honk` only imports Python's standard library and sends a single line ov
    ```
 5. Verify:
    - **Video:** `HONK!` appears immediately at 100% opacity and fades smoothly to black over 1.0 second.
-   - **Audio:** The Virtual Mic VU meter deflects immediately in sync with frame 0, while **nothing plays out of your desktop speakers** (unless you explicitly check *Monitor mic on local speakers*).
+   - **Audio:** The Virtual Mic VU meter deflects immediately in sync with frame 0, and you hear `demo.wav` on your default speakers/headphones (unless you set `monitor = false` in `config.toml`), while your own voice from a selected physical mic is **not** echoed back to your speakers.
    - **Preemption:** Running `honk demo` twice within 0.3 seconds immediately restarts both the fade and audio cleanly.
 6. In **Google Meet, Discord, Slack, Zoom, Teams, or OBS**, select:
    - Camera: **Honk Virtual Camera**
@@ -418,8 +425,9 @@ Verify:
 | `modprobe v4l2loopback` fails (`Key was rejected by service`) | UEFI Secure Boot is enabled and the DKMS module is unsigned. Follow [Secure Boot & MOK Enrollment](#secure-boot--mok-enrollment). |
 | `Permission denied opening /dev/video10` | Run `sudo usermod -aG video "$USER"` and log out/in, or install [config/udev/99-honk-v4l2.rules](./config/udev/99-honk-v4l2.rules) and reload udev. |
 | Browser does not list `Honk Virtual Camera` | Confirm `exclusive_caps=1` in `/etc/modprobe.d/honk-v4l2.conf` and confirm `honkd.service` is running (browsers hide `exclusive_caps=1` nodes until a writer opens them). |
+| Browser microphone list is empty / `Requested device not found` | If `pipewire` / `pipewire-pulse` was restarted while the browser was already open, Chromium/Firefox can lose its PulseAudio audio connection until restarted. Quit and reopen your browser (and verify `honk status` shows `Audio: OK`). |
 | `honk status` reports `sink=honk_audio_sink(MISSING)` or `mic=honk_virtual_mic(MISSING)` | Confirm `~/.config/pipewire/pipewire.conf.d/99-honk-virtual-mic.conf` is installed and run `systemctl --user restart pipewire pipewire-pulse wireplumber`. |
-| Audio fails silently on trigger | `honkd` launches `pw-play` with `-P '{ node.dont-reconnect = true }'` specifically so misconfigured audio **never leaks to desktop speakers**. Check `honk status` and `journalctl --user -u honkd`. |
+| Audio fails silently on virtual mic | `honkd` launches the virtual-mic `pw-play` stream with `-P '{ node.dont-reconnect = true }'` so missing virtual nodes fail cleanly instead of double-playing on speakers. Check `honk status` and `journalctl --user -u honkd`. |
 | `honk: command not found` | Add `export PATH="$HOME/.local/bin:$PATH"` to `~/.bashrc` or invoke `~/.local/bin/honk` directly. |
 | Changed video resolution/format in `config.toml` | Run `systemctl --user restart honkd.service` (`honk reload` hot-reloads assets, fade settings, idle image, and audio settings without breaking active camera consumers). |
 

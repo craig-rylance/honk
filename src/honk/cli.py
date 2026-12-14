@@ -76,14 +76,23 @@ def _format_status(payload: Any) -> str:
         + (f" [{video.get('card')}]" if video.get("card") else "")
     )
     if video.get("input_device"):
-        v_in_state = "live" if video.get("input_live") else "waiting"
-        video_line += f" <- input={video.get('input_device')} ({v_in_state})"
+        v_in_state = video.get("input_state") or ("live" if video.get("input_live") else "waiting")
+        consumers = video.get("consumers")
+        if consumers is not None:
+            noun = "consumer" if consumers == 1 else "consumers"
+            video_line += f" <- input={video.get('input_device')} ({v_in_state}, {consumers} {noun})"
+        else:
+            video_line += f" <- input={video.get('input_device')} ({v_in_state})"
 
+    mon_label = (
+        f"on({audio.get('monitor_target', 'default')})" if audio.get("monitor") else "off"
+    )
     audio_line = (
         f"Audio:   {a_state} sink={audio.get('target_sink')}"
         f"({'ok' if audio.get('target_sink_present') else 'MISSING'}) "
         f"mic={audio.get('source_mic')}"
         f"({'ok' if audio.get('source_mic_present') else 'MISSING'}) "
+        f"monitor={mon_label} "
         f"player={audio.get('player')}({'ok' if audio.get('player_found') else 'MISSING'})"
     )
     if audio.get("input_source"):

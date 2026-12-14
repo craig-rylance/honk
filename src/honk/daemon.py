@@ -27,6 +27,7 @@ from honk.protocol import (
     parse_request,
 )
 from honk.video import (
+    DeviceConsumerWatcher,
     FrameCompositor,
     FrameSink,
     VideoDeviceError,
@@ -63,6 +64,7 @@ class HonkDaemon:
         video_input: VideoInputSource | None = None,
         audio_engine: AudioEngine | None = None,
         audio_passthrough: AudioPassthrough | None = None,
+        consumer_watcher: DeviceConsumerWatcher | None = None,
         clock: Callable[[], float] = time.monotonic,
         config_explicit: bool = False,
         cli_overrides: dict[str, Any] | None = None,
@@ -89,6 +91,9 @@ class HonkDaemon:
         )
         self._owns_video_input = video_input is None
         self.video_input: VideoInputSource | None = video_input
+        self._owns_consumer_watcher = consumer_watcher is None
+        self._consumer_watcher: DeviceConsumerWatcher | None = consumer_watcher
+        self._watcher_registered = False
 
         self._selector = selectors.DefaultSelector()
         self._server_sock: socket.socket | None = None
@@ -170,14 +175,62 @@ class HonkDaemon:
         self._selector.register(server, selectors.EVENT_READ, data="server")
         logger.info("Listening on Unix socket %s", sock_path)
 
+    def _setup_consumer_watcher(self) -> None:
+        if self._owns_consumer_watcher and self._consumer_watcher is None:
+            self._consumer_watcher = DeviceConsumerWatcher(self.config.video.device)
+        if (
+            self._consumer_watcher is not None
+            and self._consumer_watcher.enabled
+            and not self._watcher_registered
+        ):
+            self._selector.register(
+                self._consumer_watcher.fileno(), selectors.EVENT_READ, data="video_watch"
+            )
+            self._watcher_registered = True
+
+    def _should_capture_video_input(self, now: float) -> bool:
+        if not self.config.video.input_device:
+            return False
+        if self.config.video.input_mode == "always":
+            return True
+        if self._consumer_watcher is None or not self._consumer_watcher.enabled:
+            return True
+        return self._consumer_watcher.evaluate(now)
+
+    def _sync_video_input(self, now: float, *, force_reopen: bool = False) -> None:
+        if not self._owns_video_input:
+            return
+        want = self._should_capture_video_input(now)
+        if not want:
+            if self.video_input is not None:
+                logger.info(
+                    "No virtual camera consumers active; closing physical camera %s (standby)",
+                    self.video_input.device_label,
+                )
+                self.video_input.close()
+                self.video_input = None
+            return
+
+        if force_reopen and self.video_input is not None:
+            self.video_input.close()
+            self.video_input = None
+
+        if self.video_input is None:
+            logger.info(
+                "Activating physical camera input %s (mode=%s)",
+                self.config.video.input_device,
+                self.config.video.input_mode,
+            )
+            self.video_input = open_video_input(self.config.video)
+
     def start(self) -> None:
-        """Initialize socket, passthrough streams, and signal wakeup pipe."""
+        """Initialize socket, consumer watcher, passthrough streams, and signal wakeup pipe."""
         if self._sig_r is None:
             self._setup_signal_pipe()
         if self._server_sock is None:
             self._bind_socket()
-        if self._owns_video_input and self.video_input is None and self.config.video.input_device:
-            self.video_input = open_video_input(self.config.video)
+        self._setup_consumer_watcher()
+        self._sync_video_input(self._clock())
         if self.config.audio.input_source:
             self.audio_passthrough.start()
         self._running = True
@@ -191,13 +244,23 @@ class HonkDaemon:
         self._notify_signal(b"S")
 
     def close(self) -> None:
-        """Release audio processes, physical inputs, socket, selector, and frame sink."""
+        """Release audio processes, physical inputs, watcher, socket, selector, and frame sink."""
         self.audio.stop()
         if self._owns_audio_passthrough:
             self.audio_passthrough.stop()
         if self._owns_video_input and self.video_input is not None:
             self.video_input.close()
             self.video_input = None
+        if self._consumer_watcher is not None:
+            if self._watcher_registered and self._consumer_watcher.enabled:
+                try:
+                    self._selector.unregister(self._consumer_watcher.fileno())
+                except Exception:
+                    pass
+                self._watcher_registered = False
+            if self._owns_consumer_watcher:
+                self._consumer_watcher.close()
+                self._consumer_watcher = None
         # Write a final idle frame so the virtual camera does not freeze mid-fade.
         try:
             self.sink.write_frame(memoryview(self.compositor.idle_frame))
@@ -254,6 +317,9 @@ class HonkDaemon:
         for key, _mask in events:
             if key.data == "signal":
                 self._drain_signals()
+            elif key.data == "video_watch":
+                if self._consumer_watcher is not None:
+                    self._consumer_watcher.drain(self._clock())
             elif key.data == "server":
                 self._accept_clients()
             elif key.data == "client":
@@ -264,6 +330,8 @@ class HonkDaemon:
         self.audio_passthrough.poll()
 
         now = self._clock()
+        if self._running:
+            self._sync_video_input(now)
         if self._running and now >= self._next_frame_at:
             self._emit_tick_frame(now)
             # Advance monotonic schedule without drift or burst catch-up.
@@ -495,6 +563,7 @@ class HonkDaemon:
                 v = self.config.video.__class__(
                     device=self.config.video.device,
                     input_device=v.input_device,
+                    input_mode=v.input_mode,
                     input_format=v.input_format,
                     input_fit_mode=v.input_fit_mode,
                     width=self.config.video.width,
@@ -529,17 +598,13 @@ class HonkDaemon:
         if self._owns_video_input:
             input_changed = (
                 new_config.video.input_device != prev_video.input_device
+                or new_config.video.input_mode != prev_video.input_mode
                 or new_config.video.input_format != prev_video.input_format
                 or new_config.video.input_fit_mode != prev_video.input_fit_mode
                 or new_config.video.fps != prev_video.fps
                 or new_config.video.idle_color != prev_video.idle_color
             )
-            if input_changed:
-                if self.video_input is not None:
-                    self.video_input.close()
-                    self.video_input = None
-                if new_config.video.input_device:
-                    self.video_input = open_video_input(new_config.video)
+            self._sync_video_input(self._clock(), force_reopen=input_changed)
 
         if self.fade.active_asset is not None:
             refreshed = new_cache.get(self.fade.active_asset.name)
@@ -557,10 +622,26 @@ class HonkDaemon:
 
     def build_status(self) -> dict[str, Any]:
         """Collect live daemon, video device, and PipeWire health status."""
-        video_info = inspect_video_device(self.config.video.device)
+        if hasattr(self.sink, "inspect"):
+            video_info = self.sink.inspect()
+        else:
+            video_info = inspect_video_device(self.config.video.device)
         audio_info = check_pipewire_status(self.config.audio)
         video_in_status = self.video_input.status() if self.video_input is not None else None
         audio_pt_status = self.audio_passthrough.status()
+        consumers = (
+            self._consumer_watcher.consumer_count
+            if self._consumer_watcher is not None and self._consumer_watcher.enabled
+            else None
+        )
+        if not self.config.video.input_device:
+            input_state = None
+        elif video_in_status is None:
+            input_state = "standby"
+        elif video_in_status["live"]:
+            input_state = "live"
+        else:
+            input_state = "starting"
         return {
             "version": __version__,
             "pid": os.getpid(),
@@ -582,8 +663,11 @@ class HonkDaemon:
                 "fps": self.config.video.fps,
                 "pixel_format": self.config.video.pixel_format,
                 "input_device": self.config.video.input_device,
+                "input_mode": self.config.video.input_mode,
+                "input_state": input_state,
                 "input_live": bool(video_in_status["live"]) if video_in_status else False,
                 "input_error": video_in_status["error"] if video_in_status else None,
+                "consumers": consumers,
             },
             "audio": {
                 **audio_info,

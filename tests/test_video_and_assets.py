@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import ctypes
+import os
+import stat
 import struct
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 from PIL import Image
@@ -15,6 +18,7 @@ from PIL import Image
 from honk.assets import load_asset_cache
 from honk.config import parse_config_dict
 from honk.video import (
+    V4L2_CAP_VIDEO_CAPTURE,
     V4L2Capability,
     V4L2Format,
     V4L2StreamParm,
@@ -23,6 +27,7 @@ from honk.video import (
     VIDIOC_S_FMT,
     VIDIOC_S_PARM,
     FrameCompositor,
+    inspect_video_device,
     rgb_to_yuyv,
     yuyv_to_rgb,
 )
@@ -44,6 +49,31 @@ class TestV4L2ABI(unittest.TestCase):
         else:
             self.assertEqual(ctypes.sizeof(V4L2Format), 204)
             self.assertEqual(V4L2Format.fmt.offset, 4)
+
+    def test_inspect_video_device_handles_active_v4l2loopback_exclusive_caps(self) -> None:
+        # When honkd holds /dev/video10 open with exclusive_caps=1, v4l2loopback reports
+        # V4L2_CAP_VIDEO_CAPTURE (not OUTPUT) to VIDIOC_QUERYCAP; inspect_video_device must report ok=True.
+        fake_stat = mock.Mock(st_mode=stat.S_IFCHR | 0o660)
+
+        def fake_ioctl(_fd: int, _req: int, cap: V4L2Capability) -> int:
+            cap.driver = b"v4l2 loopback"
+            cap.card = b"Honk Virtual Camera"
+            cap.device_caps = V4L2_CAP_VIDEO_CAPTURE
+            return 0
+
+        with (
+            mock.patch("honk.video.Path.exists", return_value=True),
+            mock.patch("honk.video.Path.stat", return_value=fake_stat),
+            mock.patch("honk.video.os.access", return_value=True),
+            mock.patch("honk.video.os.open", return_value=99),
+            mock.patch("honk.video.os.close"),
+            mock.patch("honk.video.fcntl.ioctl", side_effect=fake_ioctl),
+        ):
+            info = inspect_video_device("/dev/video10")
+        self.assertTrue(info["ok"])
+        self.assertEqual(info["driver"], "v4l2 loopback")
+        self.assertFalse(info["supports_output"])
+        self.assertTrue(info["supports_capture"])
 
 
 class TestVideoEncodingAndCompositing(unittest.TestCase):

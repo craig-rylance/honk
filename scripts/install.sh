@@ -161,9 +161,18 @@ EOF
     chmod 0755 "$BIN_DIR/honkd"
 }
 
+PW_CONFIG_CHANGED=0
+
 install_user_configs() {
-    info "Installing PipeWire virtual mic config to $PW_CONF_DIR/99-honk-virtual-mic.conf..."
-    run install -Dm644 "$REPO_ROOT/config/pipewire/99-honk-virtual-mic.conf" "$PW_CONF_DIR/99-honk-virtual-mic.conf"
+    local pw_src="$REPO_ROOT/config/pipewire/99-honk-virtual-mic.conf"
+    local pw_dst="$PW_CONF_DIR/99-honk-virtual-mic.conf"
+    if [[ ! -f "$pw_dst" ]] || ! cmp -s "$pw_src" "$pw_dst"; then
+        PW_CONFIG_CHANGED=1
+        info "Installing PipeWire virtual mic config to $pw_dst..."
+        run install -Dm644 "$pw_src" "$pw_dst"
+    else
+        info "PipeWire virtual mic config unchanged ($pw_dst)."
+    fi
 
     info "Installing systemd user unit to $SYSTEMD_USER_DIR/honkd.service..."
     run install -Dm644 "$REPO_ROOT/systemd/honkd.service" "$SYSTEMD_USER_DIR/honkd.service"
@@ -186,13 +195,25 @@ install_user_configs() {
     fi
 }
 
-enable_user_services() {
-    info "Restarting PipeWire/WirePlumber user units to create Honk Virtual Mic..."
-    run systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service
+pipewire_virtual_mic_ready() {
+    command -v pactl >/dev/null 2>&1 \
+        && pactl list sinks short 2>/dev/null | awk '{print $2}' | grep -qx "honk_audio_sink" \
+        && pactl list sources short 2>/dev/null | awk '{print $2}' | grep -qx "honk_virtual_mic"
+}
 
-    info "Reloading systemd user units and enabling honkd.service..."
+enable_user_services() {
+    if [[ "$PW_CONFIG_CHANGED" -eq 1 ]] || ! pipewire_virtual_mic_ready; then
+        info "Restarting PipeWire/WirePlumber user units to activate Honk Virtual Mic..."
+        run systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service
+        warn "PipeWire was restarted — if a browser is already open, restart it so it reconnects to audio devices."
+    else
+        info "Honk Virtual Mic is already active in PipeWire (skipping PipeWire restart to keep open browsers connected)."
+    fi
+
+    info "Reloading systemd user units and enabling/restarting honkd.service..."
     run systemctl --user daemon-reload
-    run systemctl --user enable --now honkd.service
+    run systemctl --user enable honkd.service
+    run systemctl --user restart honkd.service
 }
 
 main() {

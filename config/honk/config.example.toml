@@ -19,6 +19,11 @@ device = "/dev/video10"
 # Run `honk devices` to list cameras or `honk select` to pick interactively.
 # Leave empty to show idle_color / idle_image while idle.
 input_device = ""
+# When to open the physical camera:
+#   "on-demand" (default) — only opens the physical camera while an app is actively viewing
+#                           /dev/video10 (keeps the webcam indicator LED off when idle).
+#   "always"              — keeps the physical camera open continuously.
+input_mode = "on-demand"
 # V4L2 input format hint for physical camera: "auto" (prefers mjpeg when available), "mjpeg", "yuyv422"
 input_format = "auto"
 # How the physical camera feed is fitted to width x height: "cover" (crop), "contain" (letterbox), "stretch"
@@ -44,6 +49,13 @@ source = "honk_virtual_mic"
 # Run `honk devices` to list microphones or `honk select` to pick interactively.
 # Leave empty for sound-effects-only mode.
 input_source = ""
+# Play triggered sound effects on your default sound output as well so you hear them locally.
+# (Only triggered clips are monitored — your physical microphone is never echoed back to speakers.)
+monitor = true
+# Optional explicit PipeWire sink for local monitoring (leave empty for system default output)
+monitor_target = ""
+# Optional local monitoring volume override (0.0 - 2.0); commented out = match asset volume
+# monitor_volume = 0.8
 player = "pw-play"
 loopback_bin = "pw-loopback"
 # Low playback latency keeps audio start aligned with video frame 0

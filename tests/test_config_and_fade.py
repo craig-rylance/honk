@@ -22,6 +22,9 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(cfg.video.idle_rgb, (0, 0, 0))
             self.assertEqual(cfg.audio.target, "honk_audio_sink")
             self.assertEqual(cfg.audio.source, "honk_virtual_mic")
+            self.assertTrue(cfg.audio.monitor)
+            self.assertIsNone(cfg.audio.monitor_target)
+            self.assertIsNone(cfg.audio.monitor_volume)
             self.assertEqual(cfg.fade.duration_ms, 1000)
             self.assertEqual(cfg.fade.curve, "linear")
 
@@ -109,6 +112,8 @@ fit_mode = "stretch"
             parse_config_dict({"assets": {"..": {"image": "a.png"}}})
         with self.assertRaises(ConfigError):
             parse_config_dict({"audio": {"default_volume": -0.1}})
+        with self.assertRaises(ConfigError):
+            parse_config_dict({"audio": {"target": "honk_audio_sink", "monitor_target": "honk_audio_sink"}})
 
 
 class TestFadeStateMachine(unittest.TestCase):

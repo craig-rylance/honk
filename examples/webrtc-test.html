@@ -39,6 +39,7 @@
     <label style="flex-direction:row;align-items:center;gap:0.4rem;padding-bottom:0.45rem;">
       <input type="checkbox" id="monitorCheck"> Monitor mic on local speakers
     </label>
+    <button id="refreshBtn" style="background:#30363d;border-color:#484f58;">Refresh Devices</button>
     <button id="startBtn">Start Preview</button>
     <button id="stopBtn" class="stop" disabled>Stop</button>
   </div>
@@ -61,6 +62,7 @@
     const videoSelect = document.getElementById("videoSelect");
     const audioSelect = document.getElementById("audioSelect");
     const monitorCheck = document.getElementById("monitorCheck");
+    const refreshBtn = document.getElementById("refreshBtn");
     const startBtn = document.getElementById("startBtn");
     const stopBtn = document.getElementById("stopBtn");
     const preview = document.getElementById("preview");
@@ -79,19 +81,44 @@
       videoSelect.innerHTML = "";
       audioSelect.innerHTML = "";
 
+      let honkVideoId = null;
+      let honkAudioId = null;
+      const videoIds = new Set();
+      const audioIds = new Set();
+
       for (const d of devices) {
         if (d.kind === "videoinput") {
           const opt = new Option(d.label || `Camera (${d.deviceId.slice(0, 6)})`, d.deviceId);
           videoSelect.add(opt);
-          if (!prevV && /honk/i.test(d.label)) videoSelect.value = d.deviceId;
+          videoIds.add(d.deviceId);
+          if (!honkVideoId && /honk/i.test(d.label)) honkVideoId = d.deviceId;
         } else if (d.kind === "audioinput") {
           const opt = new Option(d.label || `Mic (${d.deviceId.slice(0, 6)})`, d.deviceId);
           audioSelect.add(opt);
-          if (!prevA && /honk/i.test(d.label)) audioSelect.value = d.deviceId;
+          audioIds.add(d.deviceId);
+          if (!honkAudioId && /honk/i.test(d.label)) honkAudioId = d.deviceId;
         }
       }
-      if (prevV) videoSelect.value = prevV;
-      if (prevA) audioSelect.value = prevA;
+
+      // Restore prior selection only if that deviceId is still valid; otherwise prefer Honk.
+      if (prevV && videoIds.has(prevV)) {
+        videoSelect.value = prevV;
+      } else if (honkVideoId) {
+        videoSelect.value = honkVideoId;
+      }
+
+      if (prevA && audioIds.has(prevA)) {
+        audioSelect.value = prevA;
+      } else if (honkAudioId) {
+        audioSelect.value = honkAudioId;
+      }
+
+      return {
+        hasVideoLabels: devices.some(d => d.kind === "videoinput" && d.label),
+        hasAudioLabels: devices.some(d => d.kind === "audioinput" && d.label),
+        videoCount: videoIds.size,
+        audioCount: audioIds.size,
+      };
     }
 
     function stopStream() {
@@ -110,16 +137,37 @@
     async function startStream() {
       stopStream();
       try {
-        // First request permissions if labels are not yet populated.
-        if (!videoSelect.options.length || !videoSelect.options[0].text.includes("Honk")) {
-          const probe = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
-          probe.getTracks().forEach(t => t.stop());
-          await refreshDevices();
+        let info = await refreshDevices();
+
+        // Request permission once if device labels aren't populated yet.
+        if (!info.hasVideoLabels || !info.hasAudioLabels) {
+          const probeConstraints = {
+            video: info.videoCount > 0,
+            audio: info.audioCount > 0,
+          };
+          if (probeConstraints.video || probeConstraints.audio) {
+            const probe = await navigator.mediaDevices.getUserMedia(probeConstraints);
+            probe.getTracks().forEach(t => t.stop());
+            info = await refreshDevices();
+          }
+        }
+
+        if (info.audioCount === 0) {
+          statusEl.textContent = "Error: No microphones reported by the browser. If PipeWire was just restarted, completely restart your browser so it reconnects to PipeWire.";
+          return;
+        }
+        if (info.videoCount === 0) {
+          statusEl.textContent = "Error: No cameras reported by the browser. Verify `honk status` reports Video OK.";
+          return;
         }
 
         const constraints = {
-          video: videoSelect.value ? { deviceId: { exact: videoSelect.value }, width: 1280, height: 720, frameRate: 30 } : true,
-          audio: audioSelect.value ? { deviceId: { exact: audioSelect.value }, echoCancellation: false, noiseSuppression: false, autoGainControl: false } : true,
+          video: videoSelect.value
+            ? { deviceId: { exact: videoSelect.value }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }
+            : true,
+          audio: audioSelect.value
+            ? { deviceId: { exact: audioSelect.value }, echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+            : true,
         };
         stream = await navigator.mediaDevices.getUserMedia(constraints);
         preview.srcObject = stream;
@@ -158,9 +206,17 @@
     }
 
     monitorCheck.addEventListener("change", () => { preview.muted = !monitorCheck.checked; });
+    refreshBtn.addEventListener("click", async () => {
+      const info = await refreshDevices();
+      statusEl.textContent = `Refreshed — ${info.videoCount} camera(s), ${info.audioCount} microphone(s).`
+        + (info.audioCount === 0 ? " (If PipeWire was just restarted, restart your browser.)" : "");
+    });
     startBtn.addEventListener("click", startStream);
     stopBtn.addEventListener("click", stopStream);
-    if (navigator.mediaDevices?.enumerateDevices) refreshDevices();
+    if (navigator.mediaDevices?.enumerateDevices) {
+      refreshDevices();
+      navigator.mediaDevices.addEventListener?.("devicechange", refreshDevices);
+    }
   </script>
 </body>
 </html>

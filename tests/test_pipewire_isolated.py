@@ -136,7 +136,7 @@ duration_ms = 500
                 encoding="utf-8",
             )
 
-            # Second config targeting a missing sink to prove zero speaker bleed on misconfiguration.
+            # Second config with monitor=false and missing sink: proves zero speaker bleed when off.
             bad_cfg = tmp_path / "bad_config.toml"
             bad_sock = rt / "honk-bad.sock"
             bad_cfg.write_text(
@@ -154,6 +154,7 @@ fps = 30
 [audio]
 target = "nonexistent_honk_sink"
 source = "honk_virtual_mic"
+monitor = false
 """,
                 encoding="utf-8",
             )
@@ -257,19 +258,21 @@ wait $R3 2>/dev/null || true
             self.assertTrue(status_json["data"]["audio"]["source_mic_present"])
             self.assertTrue(status_json["data"]["healthy"])
 
-            # 3. Audio arrived strongly on honk_virtual_mic and ZERO leaked to fake_desktop_speakers
+            # 3. With default monitor=true, triggered clip arrived strongly on BOTH honk_virtual_mic
+            #    AND fake_desktop_speakers (default sound output) so the user hears it too!
             mic_bytes, mic_peak, mic_rms = _analyze_s16le(mic_raw)
-            spk_bytes, spk_peak, _ = _analyze_s16le(spk_raw)
+            spk_bytes, spk_peak, spk_rms = _analyze_s16le(spk_raw)
             self.assertGreater(mic_bytes, 48000)
             self.assertGreater(mic_peak, 10000, f"Expected strong signal on virtual mic, got peak={mic_peak}")
             self.assertGreater(mic_rms, 1500.0)
             self.assertGreater(spk_bytes, 48000)
-            self.assertEqual(spk_peak, 0, f"Speaker bleed detected! peak={spk_peak}")
+            self.assertGreater(spk_peak, 10000, f"Expected triggered sound on default output, got peak={spk_peak}")
+            self.assertGreater(spk_rms, 1500.0)
 
-            # 4. Missing target sink produced ZERO speaker bleed
+            # 4. With monitor=false and missing target sink, ZERO audio leaked to desktop speakers
             bad_bytes, bad_peak, _ = _analyze_s16le(spk_bad_raw)
             self.assertGreater(bad_bytes, 20000)
-            self.assertEqual(bad_peak, 0, f"Speaker bleed on missing target! peak={bad_peak}")
+            self.assertEqual(bad_peak, 0, f"Speaker bleed on missing target with monitor=false! peak={bad_peak}")
 
             # 5. Captured video frames show idle -> bright demo.png -> smooth fade back to idle
             frame_size = 160 * 90 * 2
@@ -406,9 +409,10 @@ latency_ms = 20
             devices_json = tmp_path / "devices.json"
             status_json = tmp_path / "status.json"
             voice_only_raw = tmp_path / "voice_only.raw"
+            spk_voice_only_raw = tmp_path / "spk_voice_only.raw"
             mixed_raw = tmp_path / "mixed.raw"
+            spk_mixed_raw = tmp_path / "spk_mixed.raw"
             after_clear_raw = tmp_path / "after_clear.raw"
-            spk_raw = tmp_path / "spk.raw"
 
             py = sys.executable
             script = f"""
@@ -435,28 +439,30 @@ done
 sleep 0.4
 "{py}" -m honk.cli --socket "{sock_path}" status --json > "{status_json}"
 
-# Monitor speakers throughout the entire test
-parecord --raw --rate=48000 --channels=2 --format=s16le --latency-msec=20 -d fake_desktop_speakers.monitor "{spk_raw}" &
-R_SPK=$!
-
-# 3. Record voice-only passthrough on honk_virtual_mic
+# 3. Record voice-only passthrough on BOTH honk_virtual_mic and default speakers
+#    (voice MUST reach virtual mic and MUST NOT echo on default speakers!)
 parecord --raw --rate=48000 --channels=2 --format=s16le --latency-msec=20 -d honk_virtual_mic "{voice_only_raw}" &
 R1=$!
+parecord --raw --rate=48000 --channels=2 --format=s16le --latency-msec=20 -d fake_desktop_speakers.monitor "{spk_voice_only_raw}" &
+R1_SPK=$!
 sleep 0.2
 pw-play --target=fake_mic_injector "{voice_wav}"
 sleep 0.2
-kill -TERM $R1 2>/dev/null || true; wait $R1 2>/dev/null || true
+kill -TERM $R1 $R1_SPK 2>/dev/null || true; wait $R1 $R1_SPK 2>/dev/null || true
 
-# 4. Record mixed voice + `honk demo` SFX simultaneously on honk_virtual_mic
+# 4. Record mixed voice + `honk demo` SFX on honk_virtual_mic AND default speakers
+#    (triggered SFX MUST play on BOTH virtual mic AND default speakers!)
 parecord --raw --rate=48000 --channels=2 --format=s16le --latency-msec=20 -d honk_virtual_mic "{mixed_raw}" &
 R2=$!
+parecord --raw --rate=48000 --channels=2 --format=s16le --latency-msec=20 -d fake_desktop_speakers.monitor "{spk_mixed_raw}" &
+R2_SPK=$!
 sleep 0.2
 pw-play --target=fake_mic_injector "{voice_wav}" & V=$!
 sleep 0.15
 "{py}" -m honk.cli --socket "{sock_path}" demo
 wait $V
 sleep 0.25
-kill -TERM $R2 2>/dev/null || true; wait $R2 2>/dev/null || true
+kill -TERM $R2 $R2_SPK 2>/dev/null || true; wait $R2 $R2_SPK 2>/dev/null || true
 
 # 5. Disable mic passthrough live via `honk select --mic none` and confirm voice stops passing through
 "{py}" -m honk.cli select --config "{honk_cfg}" --socket "{sock_path}" --mic none
@@ -466,7 +472,7 @@ R3=$!
 sleep 0.2
 pw-play --target=fake_mic_injector "{voice_wav}"
 sleep 0.2
-kill -TERM $R3 $R_SPK 2>/dev/null || true; wait $R3 $R_SPK 2>/dev/null || true
+kill -TERM $R3 2>/dev/null || true; wait $R3 2>/dev/null || true
 """
             proc = subprocess.run(
                 ["dbus-run-session", "--", "bash", "-c", script],
@@ -484,30 +490,31 @@ kill -TERM $R3 $R_SPK 2>/dev/null || true; wait $R3 $R_SPK 2>/dev/null || true
             self.assertNotIn("honk_virtual_mic", mic_names)
             self.assertNotIn("honk_audio_sink.monitor", mic_names)
 
-            # 2. `honk status` reports active physical mic passthrough
+            # 2. `honk status` reports active physical mic passthrough + local monitor=true
             st = json.loads(status_json.read_text())["data"]
             self.assertTrue(st["healthy"])
+            self.assertTrue(st["audio"]["monitor"])
             self.assertEqual(st["audio"]["input_source"], "fake_usb_mic")
             self.assertTrue(st["audio"]["input_source_present"])
             self.assertTrue(st["audio"]["passthrough_active"])
 
-            # 3. Physical mic voice arrived cleanly on honk_virtual_mic
+            # 3. Physical mic voice arrived cleanly on honk_virtual_mic and ZERO echoed to speakers
             _, voice_peak, voice_rms = _analyze_s16le(voice_only_raw)
+            spk_v_bytes, spk_v_peak, _ = _analyze_s16le(spk_voice_only_raw)
             self.assertGreater(voice_peak, 7000, f"Expected voice passthrough, got peak={voice_peak}")
             self.assertGreater(voice_rms, 2000.0)
+            self.assertGreater(spk_v_bytes, 48000)
+            self.assertEqual(spk_v_peak, 0, f"Voice echoed to desktop speakers! peak={spk_v_peak}")
 
-            # 4. Mixed voice + demo.wav arrived with higher peak than voice alone
+            # 4. Triggered demo.wav mixed with voice on virtual mic AND played on default speakers
             _, mixed_peak, _ = _analyze_s16le(mixed_raw)
+            _, spk_sfx_peak, _ = _analyze_s16le(spk_mixed_raw)
             self.assertGreater(mixed_peak, 15000, f"Expected mixed voice+sfx peak, got {mixed_peak}")
+            self.assertGreater(spk_sfx_peak, 10000, f"Expected SFX on default output, got peak={spk_sfx_peak}")
 
             # 5. After `honk select --mic none`, voice no longer passes through
             _, cleared_peak, _ = _analyze_s16le(after_clear_raw)
             self.assertEqual(cleared_peak, 0, f"Expected silence after --mic none, got peak={cleared_peak}")
-
-            # 6. Zero bleed into desktop speakers across the entire run
-            spk_bytes, spk_peak, _ = _analyze_s16le(spk_raw)
-            self.assertGreater(spk_bytes, 48000)
-            self.assertEqual(spk_peak, 0, f"Speaker bleed detected! peak={spk_peak}")
 
 
 if __name__ == "__main__":
