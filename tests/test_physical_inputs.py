@@ -17,10 +17,11 @@ from unittest import mock
 import numpy as np
 from PIL import Image, ImageDraw
 
-from honk.assets import compile_image, load_asset_cache
+from honk.assets import load_asset_cache
 from honk.cli import _pick_auto_camera, main as cli_main
 from honk.config import ConfigError, VideoConfig, load_config, parse_config_dict
 from honk.daemon import HonkDaemon
+from honk.decoder_client import ImageDecoder
 from honk.devices import AudioInputDevice, VideoInputDevice, save_input_selections
 from honk.v4l2 import DeviceConsumerWatcher
 from honk.video import FFmpegVideoInput, FrameCompositor, encode_rgb_frame, yuyv_to_rgb
@@ -316,8 +317,10 @@ class TestLiveVideoCompositingAndHotSwap(unittest.TestCase):
                     "video": {"width": w, "height": h, "pixel_format": "YUYV"},
                 }
             )
-            cache = load_asset_cache(cfg)
-            badge = compile_image(cache.assets["badge"].image_key).frames[0]
+            decoder = ImageDecoder()
+            self.addCleanup(decoder.close)
+            cache = load_asset_cache(cfg, decoder)
+            badge = decoder.compile(cache.assets["badge"].image_key).frames[0]
 
             # Live webcam frame: solid bright green.
             live_rgb = np.zeros((h, w, 3), dtype=np.uint8)

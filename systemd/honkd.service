@@ -13,7 +13,8 @@ RestartSec=2s
 StandardOutput=journal
 StandardError=journal
 
-# Hardening. These also apply to the ffmpeg, pw-play, pw-loopback, and pactl child processes.
+# Hardening. These also apply to the ffmpeg, pw-play, pw-loopback, and pactl child processes, and
+# to the image decoders, which additionally sandbox themselves (see src/honk/sandbox.py).
 # ProtectSystem=, ProtectHome=, and PrivateTmp= are left out on purpose: in a user unit they need
 # unprivileged user namespaces, which Ubuntu 24.04 restricts.
 NoNewPrivileges=yes
@@ -25,6 +26,8 @@ LockPersonality=yes
 # Covers the default 512 MB image cache plus the worst case of decoding two maximum-size images.
 # Raise it together with daemon.asset_cache_mb.
 MemoryMax=3G
+# Running out of memory while decoding an image must only end that decoder process.
+OOMPolicy=continue
 
 [Install]
 WantedBy=default.target

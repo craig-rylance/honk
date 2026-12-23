@@ -29,11 +29,11 @@ from honk.assets import (
     ImageKey,
     ImageStore,
     build_idle_frame,
-    compile_image,
     load_asset_cache,
 )
 from honk.audio import AudioEngine, AudioPassthrough, check_pipewire_status
 from honk.config import AudioConfig, ConfigError, HonkConfig, load_config
+from honk.decoder_client import ImageDecoder
 from honk.fade import FadeState, FadeStateMachine
 from honk.protocol import (
     MAX_LINE_BYTES,
@@ -123,7 +123,8 @@ class HonkDaemon:
         self._clock = clock
         self._started_at = clock()
 
-        self.cache = AssetCache(idle_frame=build_idle_frame(config))
+        self.decoder = ImageDecoder()
+        self.cache = AssetCache(idle_frame=build_idle_frame(config, self.decoder))
         self.images = ImageStore(config.daemon.asset_cache_mb * 1024 * 1024)
         self.compositor = FrameCompositor(self.cache.idle_frame)
         self.fade: FadeStateMachine[_Display] = FadeStateMachine()
@@ -361,7 +362,7 @@ class HonkDaemon:
         # Emit an initial frame immediately so consumers see a live stream right away.
         self._write_idle_frame()
         self._run_in_thread(
-            "asset-scan", partial(load_asset_cache, self.config), self._on_initial_scan_done
+            "asset-scan", partial(load_asset_cache, self.config, self.decoder), self._on_initial_scan_done
         )
         # Reloads requested meanwhile must queue behind the scan, or it could undo them.
         self._reload_waiters = []
@@ -385,6 +386,7 @@ class HonkDaemon:
 
     def close(self) -> None:
         """Release audio processes, physical inputs, watcher, socket, selector, and frame sink."""
+        self.decoder.close()
         self.audio.stop()
         if self._owns_audio_passthrough:
             self.audio_passthrough.stop()
@@ -680,7 +682,7 @@ class HonkDaemon:
 
     def _load_image(self, key: ImageKey, *, warm: bool) -> None:
         self._run_in_thread(
-            "asset-load", partial(compile_image, key), partial(self._on_image_loaded, key, warm)
+            "asset-load", partial(self.decoder.compile, key), partial(self._on_image_loaded, key, warm)
         )
         self._loading.add(key)
 
@@ -873,7 +875,7 @@ class HonkDaemon:
         )
         return _PreparedReload(
             config=new_config,
-            cache=load_asset_cache(new_config, previous=self.cache),
+            cache=load_asset_cache(new_config, self.decoder, previous=self.cache),
             restart_required=restart_required,
         )
 

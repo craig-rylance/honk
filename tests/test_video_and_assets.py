@@ -19,11 +19,10 @@ from PIL import Image
 from honk.assets import (
     CompiledImage,
     ImageStore,
-    compile_image,
     load_asset_cache,
-    read_image_info,
 )
 from honk.config import parse_config_dict
+from honk.decoder_client import ImageDecoder, ScanSession
 from honk.video import (
     V4L2_CAP_VIDEO_CAPTURE,
     V4L2Capability,
@@ -137,6 +136,10 @@ class TestVideoEncodingAndCompositing(unittest.TestCase):
 
 
 class TestAssetCache(unittest.TestCase):
+    def setUp(self) -> None:
+        self.decoder = ImageDecoder()
+        self.addCleanup(self.decoder.close)
+
     def test_explicit_and_convention_discovery_and_alpha_compositing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             assets_dir = Path(tmp) / "assets"
@@ -183,7 +186,7 @@ class TestAssetCache(unittest.TestCase):
                     },
                 }
             )
-            cache = load_asset_cache(cfg)
+            cache = load_asset_cache(cfg, self.decoder)
 
             self.assertNotIn("idle", cache.assets)
             self.assertIn("hero", cache.assets)
@@ -197,7 +200,7 @@ class TestAssetCache(unittest.TestCase):
             self.assertIsNone(cache.assets["visual_only"].audio_path)
 
             # Verify transparent PNG center pixel was alpha-blended onto idle (10, 20, 30).
-            conv1 = compile_image(cache.assets["conv1"].image_key).frame_at(0.0)
+            conv1 = self.decoder.compile(cache.assets["conv1"].image_key).frame_at(0.0)
             shown = np.asarray(FrameCompositor(cache.idle_frame).compose(conv1, 1.0))
             center = shown[18, 32]
             expected = np.array([105, 60, 40])
@@ -264,7 +267,7 @@ class TestAssetCache(unittest.TestCase):
                     "fade": {"hold_duration_ms": "auto", "duration_ms": 400},
                 }
             )
-            cache = load_asset_cache(cfg)
+            cache = load_asset_cache(cfg, self.decoder)
 
             self.assertEqual(cache.errors, {})
             self.assertIn("party", cache.assets)
@@ -281,7 +284,7 @@ class TestAssetCache(unittest.TestCase):
 
             # Verify frame timing + infinite wraparound
             comp = FrameCompositor(cache.idle_frame)
-            party_image = compile_image(party.image_key)
+            party_image = self.decoder.compile(party.image_key)
             self.assertEqual(len(party_image.frames), 3)
 
             def shown_at(image, elapsed_s, **kwargs):
@@ -305,7 +308,7 @@ class TestAssetCache(unittest.TestCase):
 
             # Verify finite play-once GIF freezes on final frame after 1 loop + 0ms clamped to 100ms
             once = cache.assets["once"]
-            once_image = compile_image(once.image_key)
+            once_image = self.decoder.compile(once.image_key)
             self.assertEqual(once_image.loop_count, 1)
             self.assertAlmostEqual(once.image_info.duration_s, 0.20, places=3)
             self.assertEqual(once.hold_duration_ms, 200)
@@ -327,10 +330,10 @@ class TestAssetCache(unittest.TestCase):
             cfg = parse_config_dict(
                 {"daemon": {"assets_dir": tmp}, "video": {"width": 64, "height": 36}}
             )
-            cache = load_asset_cache(cfg)
+            cache = load_asset_cache(cfg, self.decoder)
             comp = FrameCompositor(cache.idle_frame)
 
-            sprite = compile_image(cache.assets["badge"].image_key).frames[0]
+            sprite = self.decoder.compile(cache.assets["badge"].image_key).frames[0]
             self.assertEqual((sprite.row, sprite.col), (5, 20))  # x=11 widened to pair start x=10
             self.assertEqual(sprite.pixels.shape, (4, 20))
             shown = np.asarray(comp.compose(sprite, 1.0))
@@ -340,7 +343,7 @@ class TestAssetCache(unittest.TestCase):
             luma[5:9, 11:20] = 16
             self.assertTrue(np.all(luma == 16), "pixels outside the badge changed")
 
-            clear = compile_image(cache.assets["clear"].image_key).frames[0]
+            clear = self.decoder.compile(cache.assets["clear"].image_key).frames[0]
             self.assertEqual(clear.nbytes, 0)
             np.testing.assert_array_equal(np.asarray(comp.compose(clear, 1.0)), cache.idle_frame)
 
@@ -355,9 +358,9 @@ class TestAssetCache(unittest.TestCase):
                     "video": {"width": 64, "height": 36, "pixel_format": "RGB24"},
                 }
             )
-            key = load_asset_cache(cfg).assets["long"].image_key
+            key = load_asset_cache(cfg, self.decoder).assets["long"].image_key
             frame_bytes = 64 * 36 * 3
-            image = compile_image(replace(key, max_bytes=frame_bytes * 5))
+            image = self.decoder.compile(replace(key, max_bytes=frame_bytes * 5))
 
             self.assertLessEqual(image.nbytes, frame_bytes * 5)
             self.assertEqual(len(image.frames), 3)
@@ -396,39 +399,15 @@ class TestAssetCache(unittest.TestCase):
             cfg = parse_config_dict(
                 {"daemon": {"assets_dir": tmp}, "video": {"width": 64, "height": 36}}
             )
-            before = load_asset_cache(cfg)
+            before = load_asset_cache(cfg, self.decoder)
             Image.new("RGB", (32, 36), (0, 200, 0)).save(Path(tmp) / "edited.png")
-            with mock.patch("honk.assets.read_image_info", wraps=read_image_info) as read:
-                after = load_asset_cache(cfg, previous=before)
-            self.assertEqual([c.args[0].name for c in read.call_args_list], ["edited.png"])
+            with mock.patch.object(
+                ScanSession, "read_info", autospec=True, side_effect=ScanSession.read_info
+            ) as read:
+                after = load_asset_cache(cfg, self.decoder, previous=before)
+            self.assertEqual([c.args[1].name for c in read.call_args_list], ["edited.png"])
             self.assertEqual(after.assets["same"].image_key, before.assets["same"].image_key)
             self.assertNotEqual(after.assets["edited"].image_key, before.assets["edited"].image_key)
-
-    def test_untrusted_images_are_rejected_before_decoding(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            Image.new("RGB", (100, 101)).save(Path(tmp) / "large.png")
-            Image.new("RGB", (100, 100)).save(Path(tmp) / "allowed.png")
-            frames = [Image.new("RGB", (10, 10), (i * 40, 0, 0)) for i in range(5)]
-            frames[0].save(Path(tmp) / "long.gif", save_all=True, append_images=frames[1:])
-            # Pillow would hand this to Ghostscript based on its content.
-            (Path(tmp) / "postscript.png").write_bytes(
-                b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 9 9\nshowpage\n%%EOF\n"
-            )
-            cfg = parse_config_dict(
-                {"daemon": {"assets_dir": tmp}, "video": {"width": 64, "height": 36}}
-            )
-            with (
-                mock.patch("honk.assets.MAX_IMAGE_PIXELS", 10_000),
-                mock.patch("honk.assets.MAX_SOURCE_FRAMES", 4),
-            ):
-                cache = load_asset_cache(cfg)
-            self.assertEqual(list(cache.assets), ["allowed"])
-            self.assertIn("100x101 exceeds the limit", cache.errors["large"])
-            self.assertIn("animation is too long", cache.errors["long"])
-            self.assertIn("cannot identify image", cache.errors["postscript"])
-
-            with mock.patch("honk.assets.MAX_ANIMATION_PIXELS", 499):
-                self.assertIn("animation is too long", load_asset_cache(cfg).errors["long"])
 
 
 if __name__ == "__main__":

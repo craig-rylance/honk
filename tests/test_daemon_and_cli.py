@@ -20,9 +20,10 @@ from unittest import mock
 import numpy as np
 from PIL import Image
 
-from honk.assets import compile_image, load_asset_cache
+from honk.assets import load_asset_cache
 from honk.config import parse_config_dict
 from honk.daemon import DaemonError, HonkDaemon
+from honk.decoder_client import ImageDecoder
 from honk.protocol import MAX_LINE_BYTES, default_socket_path, send_request
 from honk.video import yuyv_to_rgb
 
@@ -591,11 +592,13 @@ class TestLoopResponsiveness(unittest.TestCase):
         (self.assets_dir / "blue.wav").write_bytes(b"RIFF")
         release = threading.Event()
 
-        def gated_compile(key):
-            release.wait(3.0)
-            return compile_image(key)
+        compile_image = ImageDecoder.compile
 
-        with mock.patch("honk.daemon.compile_image", side_effect=gated_compile):
+        def gated_compile(decoder, key):
+            release.wait(3.0)
+            return compile_image(decoder, key)
+
+        with mock.patch.object(ImageDecoder, "compile", autospec=True, side_effect=gated_compile):
             self.start_daemon()
             t0 = time.monotonic()
             older = self.request_async("TRIGGER", "red")

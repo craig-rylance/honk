@@ -276,7 +276,7 @@ audio_cut_on_fade = false
 
 Images are resized and converted to YUYV/RGB24 in the background after startup and `honk reload` (or `SIGHUP`), without interrupting the camera feed. This keeps trigger latency near zero and idle CPU near 0%.
 
-- Decoded images share a memory budget (`daemon.asset_cache_mb`, default 512). Once it is full, remaining images are decoded on first use and replace the least recently used ones. Such a trigger starts its image and sound together as soon as decoding finishes (typically well under 100 ms for a photo, up to several seconds for a large animation).
+- Decoded images share a memory budget (`daemon.asset_cache_mb`, default 512). Once it is full, remaining images are decoded on first use and replace the least recently used ones. Such a trigger starts its image and sound together as soon as decoding finishes (typically about 100 ms for a photo, up to several seconds for a large animation).
 - A single animation may use up to half of the budget. Longer or larger ones play at a reduced frame rate with their total duration unchanged (a warning is logged).
 - Reloading only re-reads files that changed. An image that turns out to be corrupt while decoding is moved to the errors shown by `honk list`.
 
@@ -438,7 +438,8 @@ Verify:
 |---|---|
 | `modprobe v4l2loopback` fails (`Key was rejected by service`) | UEFI Secure Boot is enabled and the DKMS module is unsigned. Follow [Secure Boot & MOK Enrollment](#secure-boot--mok-enrollment). |
 | `Permission denied opening /dev/video10` | Install [config/udev/99-honk-v4l2.rules](./config/udev/99-honk-v4l2.rules) and reload udev. If you changed `card_label` in `/etc/modprobe.d/honk-v4l2.conf`, change the name in the rule too. For headless use, see [step 2](#2-configure-the-virtual-camera-v4l2loopback--devvideo10). |
-| `honkd` is killed with `oom-kill` | It exceeded `MemoryMax=3G` in `honkd.service`. If you raised `daemon.asset_cache_mb`, raise the limit as well with `systemctl --user edit honkd`. |
+| `honkd` is killed for running out of memory, or `honk list` shows `decoder crashed (SIGKILL)` | The service exceeded `MemoryMax=3G` in `honkd.service`. If you raised `daemon.asset_cache_mb`, raise the limit as well with `systemctl --user edit honkd`. |
+| `honk list` shows `the decoder sandbox could not be set up` | Images are only decoded inside a sandbox, which needs an x86-64 CPU and a kernel with seccomp. See [Security](#security). |
 | Image reported as `exceeds the limit` or `cannot identify image file` | See the limits under [Security](#security). Resize the image, or convert it to PNG, GIF, JPEG, or WebP. |
 | Browser does not list `Honk Virtual Camera` | Confirm `exclusive_caps=1` in `/etc/modprobe.d/honk-v4l2.conf` and confirm `honkd.service` is running (browsers hide `exclusive_caps=1` nodes until a writer opens them). |
 | Browser microphone list is empty / `Requested device not found` | If `pipewire` / `pipewire-pulse` was restarted while the browser was already open, Chromium/Firefox can lose its PulseAudio audio connection until restarted. Quit and reopen your browser (and verify `honk status` shows `Audio: OK`). |
@@ -452,7 +453,9 @@ Verify:
 ## Security
 
 - **`config.toml` is trusted.** Settings such as `audio.player`, `audio.loopback_bin`, and `video.input_device` can run programs, so keep the file writable only by you.
-- **Images and audio may be untrusted, within limits.** Images must be PNG, GIF, JPEG, or WebP by content (not just by extension), at most 64 megapixels, and animations at most 10,000 frames and 2,000 megapixels in total. Audio decoded through `ffmpeg` cannot reference other files or URLs. Decoding still happens inside `honkd`, so keep Pillow and `ffmpeg` up to date (`sudo apt upgrade`).
+- **Images and audio may be untrusted, within limits.** Images must be PNG, GIF, JPEG, or WebP by content (not just by extension), at most 64 megapixels, and animations at most 10,000 frames and 2,000 megapixels in total. Audio decoded through `ffmpeg` cannot reference other files or URLs. Keep Pillow and `ffmpeg` up to date (`sudo apt upgrade`).
+- **Images are decoded in separate sandboxed processes.** Each image gets a fresh process that cannot open files, devices, or sockets, start programs, or affect other processes (seccomp, plus Landlock where the kernel supports it). A malicious image can at worst control how it looks itself. If a decoder crashes, hangs for 60 seconds, or runs out of memory, only that image fails, with the reason shown by `honk list`. Without a working sandbox (currently on any CPU other than x86-64), images are refused, while camera and microphone passthrough keep working.
+- **Audio files are not sandboxed this way.** `ffmpeg` and `pw-play` have no network access but can read your files, so be careful with sound files from untrusted sources.
 - **The systemd unit is sandboxed.** `honkd` and its child processes have no network access, cannot gain privileges, and are limited to 3 GB of memory. A remote PipeWire/PulseAudio server (`PULSE_SERVER=tcp:...`) therefore does not work under the unit. Inspect it with `systemd-analyze --user security honkd.service`.
 - **The control socket is private** (mode `0600`). It lives in `$XDG_RUNTIME_DIR`, or in `~/.cache/honk` if there is no runtime directory.
 
