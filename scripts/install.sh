@@ -9,6 +9,7 @@ SKIP_APT=0
 NO_ENABLE=0
 WITH_SAMPLE_ASSETS=0
 FORCE_CONFIG=0
+VIDEO_GROUP=0
 DRY_RUN=0
 
 usage() {
@@ -24,6 +25,9 @@ Options:
   --no-enable           Do not restart PipeWire or enable/start systemd user units
   --with-sample-assets  Copy example demo.png and demo.wav into the assets directory
   --force-config        Overwrite existing ~/.config/honk/config.toml with example config
+  --video-group         Add your user to the 'video' group, for headless use only (e.g. over SSH).
+                        This gives all of your processes access to every camera at any time;
+                        desktop sessions already get access through the udev rule.
   --dry-run             Print actions without modifying any files or services
   -h, --help            Show this help message
 EOF
@@ -36,6 +40,7 @@ while [[ $# -gt 0 ]]; do
         --no-enable) NO_ENABLE=1; shift ;;
         --with-sample-assets) WITH_SAMPLE_ASSETS=1; shift ;;
         --force-config) FORCE_CONFIG=1; shift ;;
+        --video-group) VIDEO_GROUP=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -107,10 +112,10 @@ install_kernel_and_udev() {
     run sudo udevadm control --reload-rules
     run sudo udevadm trigger --subsystem-match=video4linux || true
 
-    if ! id -nG "$USER" | tr ' ' '\n' | grep -qx "video"; then
+    if [[ "$VIDEO_GROUP" -eq 1 ]] && ! id -nG "$USER" | tr ' ' '\n' | grep -qx "video"; then
         info "Adding $USER to the 'video' group..."
         run sudo usermod -aG video "$USER"
-        warn "Group membership change takes effect after logging out and back in (the udev uaccess rule grants immediate access on local desktop sessions)."
+        warn "Group membership change takes effect after logging out and back in."
     fi
 
     info "Loading v4l2loopback kernel module (/dev/video10)..."

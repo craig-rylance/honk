@@ -10,6 +10,7 @@ import select
 import selectors
 import signal
 import socket
+import stat
 import sys
 import threading
 import time
@@ -59,7 +60,7 @@ CLIENT_TIMEOUT_S = 1.0
 PARKED_CLIENT_TIMEOUT_S = 120.0
 AUDIO_STATUS_TTL_S = 3.0
 SINK_RETRY_INTERVAL_S = 2.0
-MAX_CONCURRENT_LOADS = 3
+MAX_CONCURRENT_LOADS = 2  # one pre-load plus one trigger; bounds peak decoding memory
 
 
 class DaemonError(RuntimeError):
@@ -145,6 +146,7 @@ class HonkDaemon:
 
         self._selector = selectors.DefaultSelector()
         self._server_sock: socket.socket | None = None
+        self._bound_socket_id: tuple[int, int] | None = None
         self._clients: dict[int, _ClientConn] = {}
         self._sig_r: int | None = None
         self._sig_w: int | None = None
@@ -235,20 +237,29 @@ class HonkDaemon:
 
     def _bind_socket(self) -> None:
         sock_path = self.config.daemon.socket_path
-        parent = Path(sock_path).parent
-        parent.mkdir(parents=True, exist_ok=True)
+        try:
+            Path(sock_path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            existing = _lstat_or_none(sock_path)
+        except OSError as exc:
+            raise DaemonError(f"Cannot access socket path {sock_path}: {exc}") from exc
 
-        if os.path.exists(sock_path):
+        if existing is not None:
+            if not stat.S_ISSOCK(existing.st_mode):
+                raise DaemonError(f"Refusing to replace {sock_path}: it is not a socket")
             # Refuse to overwrite an active daemon socket.
             probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
                 probe.settimeout(0.3)
                 probe.connect(sock_path)
             except OSError as exc:
-                if exc.errno in (errno.ECONNREFUSED, errno.ENOENT):
-                    os.unlink(sock_path)
-                else:
+                if exc.errno not in (errno.ECONNREFUSED, errno.ENOENT):
                     raise DaemonError(f"Cannot replace existing socket {sock_path}: {exc}") from exc
+                try:
+                    Path(sock_path).unlink(missing_ok=True)
+                except OSError as unlink_exc:
+                    raise DaemonError(
+                        f"Cannot replace existing socket {sock_path}: {unlink_exc}"
+                    ) from unlink_exc
             else:
                 raise DaemonError(f"Another honkd instance is already listening on {sock_path}")
             finally:
@@ -262,6 +273,8 @@ class HonkDaemon:
             finally:
                 os.umask(old_umask)
             os.chmod(sock_path, 0o600)
+            bound = os.lstat(sock_path)
+            self._bound_socket_id = (bound.st_dev, bound.st_ino)
             server.listen(32)
             server.setblocking(False)
         except OSError as exc:
@@ -397,7 +410,13 @@ class HonkDaemon:
             self._server_sock = None
             sock_path = self.config.daemon.socket_path
             try:
-                if os.path.exists(sock_path):
+                # Only remove our own socket, not something that has since taken its place.
+                current = _lstat_or_none(sock_path)
+                if (
+                    current is not None
+                    and stat.S_ISSOCK(current.st_mode)
+                    and (current.st_dev, current.st_ino) == self._bound_socket_id
+                ):
                     os.unlink(sock_path)
             except OSError:
                 pass
@@ -1069,6 +1088,13 @@ class HonkDaemon:
         logger.info("Reopened video output %s", self.sink.device_label)
         self._sink_error = None
         return True
+
+
+def _lstat_or_none(path: str) -> os.stat_result | None:
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
 
 
 def _peer_closed(client: _ClientConn) -> bool:

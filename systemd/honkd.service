@@ -13,5 +13,18 @@ RestartSec=2s
 StandardOutput=journal
 StandardError=journal
 
+# Hardening. These also apply to the ffmpeg, pw-play, pw-loopback, and pactl child processes.
+# ProtectSystem=, ProtectHome=, and PrivateTmp= are left out on purpose: in a user unit they need
+# unprivileged user namespaces, which Ubuntu 24.04 restricts.
+NoNewPrivileges=yes
+# No network access. PipeWire, PulseAudio, and D-Bus are all reached over Unix sockets.
+RestrictAddressFamilies=AF_UNIX
+# Without this, RestrictAddressFamilies= could be bypassed through the 32-bit syscall ABI.
+SystemCallArchitectures=native
+LockPersonality=yes
+# Covers the default 512 MB image cache plus the worst case of decoding two maximum-size images.
+# Raise it together with daemon.asset_cache_mb.
+MemoryMax=3G
+
 [Install]
 WantedBy=default.target

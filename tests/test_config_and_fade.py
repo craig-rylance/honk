@@ -128,6 +128,10 @@ fit_mode = "stretch"
         auto_cfg = parse_config_dict({"fade": {"hold_duration_ms": "auto"}})
         self.assertEqual(auto_cfg.fade.hold_duration_ms, "auto")
 
+    def test_asset_name_with_trailing_newline_is_rejected(self) -> None:
+        with self.assertRaises(ConfigError):
+            parse_config_dict({"assets": {"demo\n": {"image": "demo.png"}}})
+
 
 class TestFadeStateMachine(unittest.TestCase):
     def test_linear_fade_lifecycle(self) -> None:

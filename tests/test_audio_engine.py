@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import os
+import shutil
 import stat
+import subprocess
 import tempfile
 import time
 import unittest
+import wave
 from pathlib import Path
 from unittest import mock
 
@@ -148,6 +151,35 @@ sleep 10
                 engine.stop()
             self.assertIsNotNone(decoder.poll())
             self.assertIsNotNone(player.poll())
+
+    @unittest.skipUnless(shutil.which("ffmpeg") is not None, "ffmpeg required")
+    def test_ffmpeg_fallback_decodes_clip_but_not_files_it_references(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="honk-aud-pl-") as tmp:
+            tmp_path = Path(tmp)
+            played = tmp_path / "played.raw"
+            player = tmp_path / "player"
+            player.write_text(f"#!/bin/sh\nexec cat > '{played}'\n", encoding="utf-8")
+            player.chmod(0o755)
+            with wave.open(str(tmp_path / "other.wav"), "wb") as wav:
+                wav.setparams((1, 2, 48000, 0, "NONE", ""))
+                wav.writeframes(bytes(9600))
+            clip = tmp_path / "clip.m4a"
+            subprocess.run(
+                ["ffmpeg", "-loglevel", "error", "-i", str(tmp_path / "other.wav"), str(clip)],
+                check=True,
+            )
+            playlist = tmp_path / "playlist.m4a"
+            playlist.write_text("ffconcat version 1.0\nfile other.wav\n", encoding="utf-8")
+
+            engine = AudioEngine(AudioConfig(player=str(player), monitor=False))
+            sizes = {}
+            for path in (clip, playlist):
+                self.assertTrue(engine.play(path))
+                for proc in engine._active[0].procs:
+                    proc.wait(timeout=5.0)
+                sizes[path] = played.stat().st_size
+            self.assertGreater(sizes[clip], 0)
+            self.assertEqual(sizes[playlist], 0)
 
 
 if __name__ == "__main__":

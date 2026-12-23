@@ -627,8 +627,8 @@ class V4L2OutputDevice:
         except PermissionError as exc:
             raise VideoDeviceError(
                 f"Permission denied opening {path}. "
-                "Add your user to the 'video' group (`sudo usermod -aG video $USER`) "
-                "or install the honk udev rule, then re-login."
+                "Install the honk udev rule (config/udev/99-honk-v4l2.rules), or for headless "
+                "use add your user to the 'video' group, then re-login."
             ) from exc
         except OSError as exc:
             raise VideoDeviceError(f"Failed to open {path}: {exc}") from exc

@@ -1,4 +1,6 @@
-# Optional udev rule granting RW access to /dev/video10 for the video group
-# and the active local desktop session (via systemd-logind uaccess).
+# Grants RW access to the Honk Virtual Camera for the active local desktop session (via
+# systemd-logind uaccess) and for the video group.
+# The name must match card_label in /etc/modprobe.d/honk-v4l2.conf; without it, this rule would
+# also apply to a real camera that happens to be numbered video10.
 # Install to: /etc/udev/rules.d/99-honk-v4l2.rules
-SUBSYSTEM=="video4linux", KERNEL=="video10", GROUP="video", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="video4linux", KERNEL=="video10", ATTR{name}=="Honk Virtual Camera", GROUP="video", MODE="0660", TAG+="uaccess"

@@ -171,6 +171,18 @@ player = "true"
             self.assertFalse(conf_file.exists())
             self.assertFalse(demo_png.exists())
 
+    def test_video_group_membership_is_opt_in(self) -> None:
+        for args, expected in (([], False), (["--video-group"], True)):
+            dry = subprocess.run(
+                [str(INSTALL_SH), "--dry-run", "--skip-apt", "--no-enable", *args],
+                env={**os.environ, "USER": "nobody"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertEqual("usermod" in dry.stdout, expected)
+
 
 if __name__ == "__main__":
     unittest.main()

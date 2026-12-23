@@ -49,7 +49,7 @@ if [[ -c "$VIDEO_DEV" ]]; then
     if [[ -r "$VIDEO_DEV" && -w "$VIDEO_DEV" ]]; then
         ok "Virtual camera node $VIDEO_DEV exists and is readable/writable"
     else
-        fail "$VIDEO_DEV exists but lacks RW permissions for $USER (add user to 'video' group or install udev rule)"
+        fail "$VIDEO_DEV exists but lacks RW permissions for $USER (install config/udev/99-honk-v4l2.rules, or for headless use add your user to the 'video' group)"
     fi
 else
     fail "Virtual camera node $VIDEO_DEV does not exist"

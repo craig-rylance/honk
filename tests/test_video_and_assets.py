@@ -404,6 +404,32 @@ class TestAssetCache(unittest.TestCase):
             self.assertEqual(after.assets["same"].image_key, before.assets["same"].image_key)
             self.assertNotEqual(after.assets["edited"].image_key, before.assets["edited"].image_key)
 
+    def test_untrusted_images_are_rejected_before_decoding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            Image.new("RGB", (100, 101)).save(Path(tmp) / "large.png")
+            Image.new("RGB", (100, 100)).save(Path(tmp) / "allowed.png")
+            frames = [Image.new("RGB", (10, 10), (i * 40, 0, 0)) for i in range(5)]
+            frames[0].save(Path(tmp) / "long.gif", save_all=True, append_images=frames[1:])
+            # Pillow would hand this to Ghostscript based on its content.
+            (Path(tmp) / "postscript.png").write_bytes(
+                b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 9 9\nshowpage\n%%EOF\n"
+            )
+            cfg = parse_config_dict(
+                {"daemon": {"assets_dir": tmp}, "video": {"width": 64, "height": 36}}
+            )
+            with (
+                mock.patch("honk.assets.MAX_IMAGE_PIXELS", 10_000),
+                mock.patch("honk.assets.MAX_SOURCE_FRAMES", 4),
+            ):
+                cache = load_asset_cache(cfg)
+            self.assertEqual(list(cache.assets), ["allowed"])
+            self.assertIn("100x101 exceeds the limit", cache.errors["large"])
+            self.assertIn("animation is too long", cache.errors["long"])
+            self.assertIn("cannot identify image", cache.errors["postscript"])
+
+            with mock.patch("honk.assets.MAX_ANIMATION_PIXELS", 499):
+                self.assertIn("animation is too long", load_asset_cache(cfg).errors["long"])
+
 
 if __name__ == "__main__":
     unittest.main()

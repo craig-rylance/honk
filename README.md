@@ -116,13 +116,14 @@ sudo install -Dm644 config/modprobe.d/honk-v4l2.conf /etc/modprobe.d/honk-v4l2.c
 sudo install -Dm644 config/udev/99-honk-v4l2.rules /etc/udev/rules.d/99-honk-v4l2.rules
 ```
 
-Grant your user video access and reload udev:
+Reload udev so the rule gives your desktop session access to the virtual camera:
 
 ```bash
-sudo usermod -aG video "$USER"
 sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=video4linux
 ```
+
+> **Headless use only:** without an active desktop session (e.g. over SSH), also run `sudo usermod -aG video "$USER"` and log in again (or pass `--video-group` to `install.sh`). This gives every process you run access to all cameras at any time, so skip it on a normal desktop. To undo it, run `sudo gpasswd -d "$USER" video`.
 
 Load the kernel module now and verify `/dev/video10`:
 
@@ -436,13 +437,24 @@ Verify:
 | Symptom | Cause & Fix |
 |---|---|
 | `modprobe v4l2loopback` fails (`Key was rejected by service`) | UEFI Secure Boot is enabled and the DKMS module is unsigned. Follow [Secure Boot & MOK Enrollment](#secure-boot--mok-enrollment). |
-| `Permission denied opening /dev/video10` | Run `sudo usermod -aG video "$USER"` and log out/in, or install [config/udev/99-honk-v4l2.rules](./config/udev/99-honk-v4l2.rules) and reload udev. |
+| `Permission denied opening /dev/video10` | Install [config/udev/99-honk-v4l2.rules](./config/udev/99-honk-v4l2.rules) and reload udev. If you changed `card_label` in `/etc/modprobe.d/honk-v4l2.conf`, change the name in the rule too. For headless use, see [step 2](#2-configure-the-virtual-camera-v4l2loopback--devvideo10). |
+| `honkd` is killed with `oom-kill` | It exceeded `MemoryMax=3G` in `honkd.service`. If you raised `daemon.asset_cache_mb`, raise the limit as well with `systemctl --user edit honkd`. |
+| Image reported as `exceeds the limit` or `cannot identify image file` | See the limits under [Security](#security). Resize the image, or convert it to PNG, GIF, JPEG, or WebP. |
 | Browser does not list `Honk Virtual Camera` | Confirm `exclusive_caps=1` in `/etc/modprobe.d/honk-v4l2.conf` and confirm `honkd.service` is running (browsers hide `exclusive_caps=1` nodes until a writer opens them). |
 | Browser microphone list is empty / `Requested device not found` | If `pipewire` / `pipewire-pulse` was restarted while the browser was already open, Chromium/Firefox can lose its PulseAudio audio connection until restarted. Quit and reopen your browser (and verify `honk status` shows `Audio: OK`). |
 | `honk status` reports `sink=honk_audio_sink(MISSING)` or `mic=honk_virtual_mic(MISSING)` | Confirm `~/.config/pipewire/pipewire.conf.d/99-honk-virtual-mic.conf` is installed and run `systemctl --user restart pipewire pipewire-pulse wireplumber`. |
 | Audio fails silently on virtual mic | `honkd` launches the virtual-mic `pw-play` stream with `-P '{ node.dont-reconnect = true }'` so missing virtual nodes fail cleanly instead of double-playing on speakers. Check `honk status` and `journalctl --user -u honkd`. |
 | `honk: command not found` | Add `export PATH="$HOME/.local/bin:$PATH"` to `~/.bashrc` or invoke `~/.local/bin/honk` directly. |
 | Changed video resolution/format in `config.toml` | Run `systemctl --user restart honkd.service` (`honk reload` hot-reloads assets, fade settings, idle image, and audio settings without breaking active camera consumers). |
+
+---
+
+## Security
+
+- **`config.toml` is trusted.** Settings such as `audio.player`, `audio.loopback_bin`, and `video.input_device` can run programs, so keep the file writable only by you.
+- **Images and audio may be untrusted, within limits.** Images must be PNG, GIF, JPEG, or WebP by content (not just by extension), at most 64 megapixels, and animations at most 10,000 frames and 2,000 megapixels in total. Audio decoded through `ffmpeg` cannot reference other files or URLs. Decoding still happens inside `honkd`, so keep Pillow and `ffmpeg` up to date (`sudo apt upgrade`).
+- **The systemd unit is sandboxed.** `honkd` and its child processes have no network access, cannot gain privileges, and are limited to 3 GB of memory. A remote PipeWire/PulseAudio server (`PULSE_SERVER=tcp:...`) therefore does not work under the unit. Inspect it with `systemd-analyze --user security honkd.service`.
+- **The control socket is private** (mode `0600`). It lives in `$XDG_RUNTIME_DIR`, or in `~/.cache/honk` if there is no runtime directory.
 
 ---
 

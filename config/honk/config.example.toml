@@ -8,13 +8,14 @@
 [daemon]
 # Directory scanned for convention-based assets and used for relative asset paths.
 assets_dir = "~/.local/share/honk/assets"
-# Leave empty to use $XDG_RUNTIME_DIR/honk.sock (fallback: /tmp/honk-<uid>.sock).
+# Leave empty to use $XDG_RUNTIME_DIR/honk.sock (or ~/.cache/honk/honk.sock if there is no runtime directory).
 socket_path = ""
 # Log verbosity: DEBUG, INFO, WARNING, ERROR
 log_level = "INFO"
 # Memory budget (MB) for decoded images. Images are pre-loaded in the background until it is full;
 # the rest are decoded on first use, replacing the least recently used ones. A single animation may
 # use up to half of it, dropping frames if necessary.
+# If you raise this, also raise MemoryMax= (`systemctl --user edit honkd`).
 asset_cache_mb = 512
 
 [video]

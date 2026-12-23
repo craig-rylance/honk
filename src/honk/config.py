@@ -15,7 +15,7 @@ VALID_PIXEL_FORMATS = ("YUYV", "RGB24")
 VALID_FIT_MODES = ("contain", "cover", "stretch")
 VALID_INPUT_MODES = ("on-demand", "always")
 VALID_FADE_CURVES = ("linear", "ease-out", "ease-in-out")
-ASSET_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+ASSET_NAME_RE = re.compile(r"[A-Za-z0-9._-]+")
 HEX_COLOR_RE = re.compile(r"^#?([0-9A-Fa-f]{6})$")
 
 
@@ -42,7 +42,7 @@ def default_assets_dir() -> Path:
 
 def validate_asset_name(name: str) -> str:
     """Validate an asset identifier."""
-    if not name or name in (".", "..") or not ASSET_NAME_RE.match(name):
+    if not name or name in (".", "..") or not ASSET_NAME_RE.fullmatch(name):
         raise ConfigError(
             f"Invalid asset name {name!r}: must match {ASSET_NAME_RE.pattern} and not be '.' or '..'"
         )

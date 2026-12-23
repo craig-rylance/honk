@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import socket
 import stat
 import subprocess
 import sys
@@ -22,7 +23,7 @@ from PIL import Image
 from honk.assets import compile_image, load_asset_cache
 from honk.config import parse_config_dict
 from honk.daemon import DaemonError, HonkDaemon
-from honk.protocol import MAX_LINE_BYTES, send_request
+from honk.protocol import MAX_LINE_BYTES, default_socket_path, send_request
 from honk.video import yuyv_to_rgb
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -503,7 +504,7 @@ class TestLoopResponsiveness(unittest.TestCase):
     def save_image(self, name: str, color: tuple[int, int, int]) -> None:
         Image.new("RGB", (64, 36), color).save(self.assets_dir / f"{name}.png")
 
-    def start_daemon(self) -> HonkDaemon:
+    def make_daemon(self) -> HonkDaemon:
         config = parse_config_dict(
             {
                 "daemon": {"assets_dir": str(self.assets_dir), "socket_path": self.sock_path},
@@ -511,7 +512,10 @@ class TestLoopResponsiveness(unittest.TestCase):
             }
         )
         # No config file, so RELOAD never reads the developer's own ~/.config/honk.
-        daemon = HonkDaemon(config, frame_sink=self.sink, audio_engine=self.audio)
+        return HonkDaemon(config, frame_sink=self.sink, audio_engine=self.audio)
+
+    def start_daemon(self) -> HonkDaemon:
+        daemon = self.make_daemon()
         thread = threading.Thread(target=daemon.run, daemon=True)
         thread.start()
 
@@ -667,6 +671,41 @@ class TestLoopResponsiveness(unittest.TestCase):
         info = os.stat(self.sock_path)
         self.assertTrue(stat.S_ISSOCK(info.st_mode))
         self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+
+    def test_only_stale_sockets_are_replaced_and_only_own_socket_is_removed(self) -> None:
+        path = Path(self.sock_path)
+        path.write_text("precious", encoding="utf-8")
+        with self.assertRaisesRegex(DaemonError, "not a socket"):
+            self.make_daemon().start()
+        self.assertEqual(path.read_text(encoding="utf-8"), "precious")
+        path.unlink()
+
+        stale = socket.socket(socket.AF_UNIX)
+        stale.bind(self.sock_path)
+        stale.close()
+        with (
+            mock.patch("honk.daemon.Path.unlink", side_effect=PermissionError("not yours")),
+            self.assertRaisesRegex(DaemonError, "not yours"),
+        ):
+            self.make_daemon().start()
+
+        daemon = self.make_daemon()
+        daemon.start()
+        path.unlink()
+        path.write_text("precious", encoding="utf-8")
+        daemon.close()
+        self.assertEqual(path.read_text(encoding="utf-8"), "precious")
+
+
+class TestDefaultSocketPath(unittest.TestCase):
+    def test_fallback_never_uses_a_shared_directory(self) -> None:
+        with mock.patch.dict(os.environ, {"HOME": "/home/someone"}):
+            os.environ.pop("HONK_SOCKET", None)
+            os.environ.pop("XDG_RUNTIME_DIR", None)
+            with mock.patch("honk.protocol.os.path.isdir", return_value=True):
+                self.assertEqual(default_socket_path(), f"/run/user/{os.getuid()}/honk.sock")
+            with mock.patch("honk.protocol.os.path.isdir", return_value=False):
+                self.assertEqual(default_socket_path(), "/home/someone/.cache/honk/honk.sock")
 
 
 if __name__ == "__main__":

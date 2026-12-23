@@ -202,13 +202,17 @@ class AudioEngine:
         target: str | None,
         strict_target: bool,
     ) -> tuple[list[subprocess.Popen[bytes]], int] | None:
+        # ffmpeg detects playlists by content, and those can name other files or URLs. Allowing
+        # only an already open descriptor (which, unlike a pipe, can seek) keeps it to this file.
         ffmpeg_cmd = [
             ffmpeg_bin,
             "-nostdin",
             "-loglevel",
             "error",
+            "-protocol_whitelist",
+            "fd",
             "-i",
-            str(audio_path),
+            "fd:",
             "-f",
             "s16le",
             "-acodec",
@@ -223,15 +227,16 @@ class AudioEngine:
             volume, target=target, strict_target=strict_target, raw=True
         )
         try:
-            ff_proc = subprocess.Popen(
-                ffmpeg_cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                # A new group rather than a new session: the player can only join a process
-                # group that belongs to its own session.
-                process_group=0,
-            )
+            with audio_path.open("rb") as audio_file:
+                ff_proc = subprocess.Popen(
+                    ffmpeg_cmd,
+                    stdin=audio_file,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    # A new group rather than a new session: the player can only join a process
+                    # group that belongs to its own session.
+                    process_group=0,
+                )
             pgid = ff_proc.pid
             assert ff_proc.stdout is not None
             with ff_proc.stdout:

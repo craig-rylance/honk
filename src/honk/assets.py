@@ -11,7 +11,8 @@ import itertools
 import logging
 import os
 from collections import OrderedDict
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,14 @@ AUDIO_EXTENSIONS = (".wav", ".flac", ".ogg", ".mp3")
 MIN_FRAME_DURATION_MS = 20
 DEFAULT_FRAME_DURATION_MS = 100
 MAX_ANIMATION_FRAMES = 300
+
+# Assets may be untrusted downloads. Pillow picks a decoder by content rather than extension, so
+# only the documented formats are allowed (others include EPS, which launches Ghostscript).
+IMAGE_FORMATS = ("PNG", "GIF", "JPEG", "WEBP")
+MAX_IMAGE_PIXELS = 64_000_000
+MAX_SOURCE_FRAMES = 10_000
+MAX_ANIMATION_PIXELS = 2_000_000_000  # width * height * frames, e.g. 32 s of 1080p at 30 fps
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 
 class AssetError(RuntimeError):
@@ -223,11 +232,30 @@ def _fit_rgba(
     raise AssetError(f"Unsupported fit_mode: {fit_mode!r}")
 
 
+def _check_dimensions(img: Image.Image) -> None:
+    if img.width * img.height > MAX_IMAGE_PIXELS:
+        raise AssetError(
+            f"{img.width}x{img.height} exceeds the limit of {MAX_IMAGE_PIXELS // 1_000_000} megapixels"
+        )
+
+
+@contextmanager
+def _open_image(path: Path) -> Iterator[Image.Image]:
+    """Open an image, enforcing format and size limits before any pixels are decoded."""
+    with Image.open(path, formats=IMAGE_FORMATS) as img:
+        _check_dimensions(img)
+        yield img
+
+
+def _load_static_rgba(img: Image.Image) -> Image.Image:
+    ImageOps.exif_transpose(img, in_place=True)
+    return img.convert("RGBA")
+
+
 def _load_fitted_rgba(path: Path, width: int, height: int, fit_mode: str) -> Image.Image:
     try:
-        with Image.open(path) as img:
-            transposed = ImageOps.exif_transpose(img)
-            rgba = transposed.convert("RGBA")
+        with _open_image(path) as img:
+            rgba = _load_static_rgba(img)
     except Exception as exc:
         raise AssetError(f"Failed to load image {path}: {exc}") from exc
     fitted, offset_x, offset_y = _fit_rgba(rgba, width, height, fit_mode)
@@ -252,22 +280,32 @@ def _file_signature(path: Path) -> FileSignature:
 
 
 def _is_animation(img: Image.Image) -> bool:
-    return bool(getattr(img, "is_animated", False)) and int(getattr(img, "n_frames", 1)) > 1
+    return bool(getattr(img, "is_animated", False))
+
+
+def _iter_frames(img: Image.Image) -> Iterator[tuple[Image.Image, float]]:
+    """Decode animation frames with their durations, enforcing limits before each decode."""
+    total_pixels = 0
+    for index, frame in enumerate(ImageSequence.Iterator(img)):
+        _check_dimensions(frame)  # GIF frames can enlarge the canvas
+        total_pixels += frame.width * frame.height
+        if index >= MAX_SOURCE_FRAMES or total_pixels > MAX_ANIMATION_PIXELS:
+            raise AssetError(
+                f"animation is too long: the limit is {MAX_SOURCE_FRAMES} frames and "
+                f"{MAX_ANIMATION_PIXELS // 1_000_000} megapixels in total"
+            )
+        frame.load()  # WebP only reports a frame's duration once it is loaded
+        yield frame, _normalize_frame_duration_s(frame.info.get("duration"))
 
 
 def read_image_info(path: Path) -> ImageInfo:
     """Read playback metadata; animations are walked at native size to sum frame durations."""
     try:
-        with Image.open(path) as img:
+        with _open_image(path) as img:
             if not _is_animation(img):
                 return ImageInfo()
-            frame_count = 0
-            duration_s = 0.0
-            for frame in ImageSequence.Iterator(img):
-                frame.load()  # WebP only reports a frame's duration once it is loaded
-                frame_count += 1
-                duration_s += _normalize_frame_duration_s(frame.info.get("duration"))
-            return ImageInfo(frame_count=frame_count, duration_s=duration_s)
+            durations = [duration_s for _, duration_s in _iter_frames(img)]
+            return ImageInfo(frame_count=len(durations), duration_s=sum(durations))
     except Exception as exc:
         raise AssetError(f"Failed to load image {path}: {exc}") from exc
 
@@ -380,9 +418,7 @@ def _compile_animation(img: Image.Image, key: ImageKey, max_frames: int) -> Comp
 
     loop_count = _read_loop_count(img)
     builder = _AnimationBuilder(key)
-    for idx, frame in enumerate(ImageSequence.Iterator(img)):
-        frame.load()
-        duration_s = _normalize_frame_duration_s(frame.info.get("duration"))
+    for idx, (frame, duration_s) in enumerate(_iter_frames(img)):
         if keep_indices is not None and idx not in keep_indices:
             builder.extend(duration_s)
         else:
@@ -394,11 +430,10 @@ def compile_image(key: ImageKey, *, max_frames: int = MAX_ANIMATION_FRAMES) -> C
     """Decode, fit, and encode an image. Slow: the daemon runs this on a worker thread."""
     path = key.file.path
     try:
-        with Image.open(path) as img:
+        with _open_image(path) as img:
             if _is_animation(img):
                 return _compile_animation(img, key, max_frames)
-            rgba = ImageOps.exif_transpose(img).convert("RGBA")
-            return CompiledImage(frames=(_make_sprite(rgba, key),))
+            return CompiledImage(frames=(_make_sprite(_load_static_rgba(img), key),))
     except Exception as exc:
         raise AssetError(f"Failed to load image {path}: {exc}") from exc
 
@@ -461,7 +496,7 @@ def _discover_convention_specs(config: HonkConfig, exclude_paths: set[Path]) -> 
         stem = entry.stem
         if stem in config.assets:
             continue
-        if not stem or stem in (".", "..") or not ASSET_NAME_RE.match(stem):
+        if not stem or stem in (".", "..") or not ASSET_NAME_RE.fullmatch(stem):
             logger.debug("Skipping file with non-asset stem: %s", entry.name)
             continue
 

@@ -20,7 +20,11 @@ def default_socket_path() -> str:
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
     if runtime_dir:
         return os.path.join(runtime_dir, DEFAULT_SOCKET_NAME)
-    return os.path.join("/tmp", f"honk-{os.getuid()}.sock")
+    login_runtime_dir = f"/run/user/{os.getuid()}"
+    if os.path.isdir(login_runtime_dir):
+        return os.path.join(login_runtime_dir, DEFAULT_SOCKET_NAME)
+    # Never a shared directory such as /tmp, where another user could claim the name first.
+    return os.path.join(os.path.expanduser("~"), ".cache", "honk", DEFAULT_SOCKET_NAME)
 
 
 def encode_request(command: str, arg: str | None = None) -> bytes:
