@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import io
 import logging
 import os
+import select
 import shutil
 import signal
 import stat
 import subprocess
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import IO, Any, Protocol
 
 import numpy as np
 
@@ -175,18 +178,28 @@ def encode_alpha_mask_256(alpha_u8: np.ndarray, pixel_format: str) -> np.ndarray
     return a + (a >> 7)
 
 
+@dataclass(frozen=True)
+class Sprite:
+    """Encoded foreground rectangle positioned inside an output frame.
+
+    `row` and `col` index the encoded frame array, so `col` counts bytes for YUYV.
+    """
+
+    pixels: np.ndarray
+    alpha: np.ndarray | None  # uint8, broadcastable to `pixels` (None if fully opaque)
+    row: int
+    col: int
+
+    @property
+    def nbytes(self) -> int:
+        return self.pixels.nbytes + (self.alpha.nbytes if self.alpha is not None else 0)
+
+
 class FrameCompositor:
     """Pre-allocated, overflow-safe linear alpha compositor for static or live backgrounds."""
 
     def __init__(self, idle_frame: np.ndarray) -> None:
-        self._idle_u8 = np.ascontiguousarray(idle_frame, dtype=np.uint8)
-        self._idle_i32 = self._idle_u8.astype(np.int32)
-        self._scratch_i32 = np.empty_like(self._idle_i32)
-        self._bg_i32 = np.empty_like(self._idle_i32)
-        self._fg_i32 = np.empty_like(self._idle_i32)
-        self._weight_i32 = np.empty_like(self._idle_i32)
-        self._shift_i32 = np.empty_like(self._idle_i32)
-        self._out_u8 = np.empty_like(self._idle_u8)
+        self.update_idle(idle_frame)
 
     @property
     def idle_frame(self) -> np.ndarray:
@@ -194,94 +207,58 @@ class FrameCompositor:
 
     def update_idle(self, idle_frame: np.ndarray) -> None:
         self._idle_u8 = np.ascontiguousarray(idle_frame, dtype=np.uint8)
-        self._idle_i32 = self._idle_u8.astype(np.int32)
-        if self._scratch_i32.shape != self._idle_i32.shape:
-            self._scratch_i32 = np.empty_like(self._idle_i32)
-            self._bg_i32 = np.empty_like(self._idle_i32)
-            self._fg_i32 = np.empty_like(self._idle_i32)
-            self._weight_i32 = np.empty_like(self._idle_i32)
-            self._shift_i32 = np.empty_like(self._idle_i32)
-            self._out_u8 = np.empty_like(self._idle_u8)
-
-    def _blend_over(
-        self,
-        bg_u8: np.ndarray,
-        bg_i32: np.ndarray,
-        fg: np.ndarray,
-        alpha_mask: np.ndarray | None,
-        weight: int,
-    ) -> memoryview:
-        if alpha_mask is None:
-            if weight >= 256:
-                return memoryview(fg)
-            np.copyto(self._fg_i32, fg, casting="unsafe")
-            np.subtract(self._fg_i32, bg_i32, out=self._scratch_i32)
-            self._scratch_i32 *= weight
-            self._scratch_i32 += 128
-            self._scratch_i32 >>= 8
-            self._scratch_i32 += bg_i32
-            np.clip(self._scratch_i32, 0, 255, out=self._scratch_i32)
-            np.copyto(self._out_u8, self._scratch_i32, casting="unsafe")
-            return memoryview(self._out_u8)
-
-        # Per-pixel alpha (transparent PNG/GIF or letterboxed image over static or live background)
-        np.copyto(self._fg_i32, fg, casting="unsafe")
-        np.subtract(self._fg_i32, bg_i32, out=self._scratch_i32)
-        if alpha_mask.dtype == np.uint8:
-            np.copyto(self._weight_i32, alpha_mask, casting="unsafe")
-            np.right_shift(self._weight_i32, 7, out=self._shift_i32)
-            self._weight_i32 += self._shift_i32
-            self._weight_i32 *= min(weight, 256)
-        else:
-            np.multiply(alpha_mask, min(weight, 256), out=self._weight_i32)
-        self._scratch_i32 *= self._weight_i32
-        self._scratch_i32 += 32768
-        self._scratch_i32 >>= 16
-        self._scratch_i32 += bg_i32
-        np.clip(self._scratch_i32, 0, 255, out=self._scratch_i32)
-        np.copyto(self._out_u8, self._scratch_i32, casting="unsafe")
-        return memoryview(self._out_u8)
+        self._out_u8 = np.empty_like(self._idle_u8)
+        self._diff_i32 = np.empty(self._idle_u8.size, dtype=np.int32)
+        self._weight_i32 = np.empty(self._idle_u8.size, dtype=np.int32)
 
     def compose(
         self,
-        full_frame: np.ndarray | None,
-        delta_i16: np.ndarray | None,
+        sprite: Sprite | None,
         alpha: float,
         *,
         live_bg: np.ndarray | None = None,
-        fg_frame: np.ndarray | None = None,
-        alpha_mask_256: np.ndarray | None = None,
     ) -> memoryview:
-        """Return a memoryview of the output frame bytes for the given alpha."""
-        weight = int(round(alpha * 256.0)) if alpha > 0.0 else 0
-
+        """Return a memoryview of the output frame with `sprite` blended at opacity `alpha`."""
         if live_bg is not None and live_bg.shape == self._idle_u8.shape:
-            fg = fg_frame if fg_frame is not None else full_frame
-            if fg is None or weight <= 0:
-                return memoryview(live_bg)
-            np.copyto(self._bg_i32, live_bg, casting="unsafe")
-            return self._blend_over(live_bg, self._bg_i32, fg, alpha_mask_256, weight)
+            bg = live_bg
+        else:
+            bg = self._idle_u8
 
-        if weight <= 0:
-            return memoryview(self._idle_u8)
+        weight = min(256, int(round(alpha * 256.0))) if alpha > 0.0 else 0
+        if sprite is None or weight == 0 or sprite.pixels.size == 0:
+            return memoryview(bg)
 
-        # Static idle background fast path when delta_i16 is precomputed
-        if full_frame is not None and delta_i16 is not None:
-            if weight >= 256:
-                return memoryview(full_frame)
-            np.multiply(delta_i16, weight, out=self._scratch_i32)
-            self._scratch_i32 += 128
-            self._scratch_i32 >>= 8
-            self._scratch_i32 += self._idle_i32
-            np.clip(self._scratch_i32, 0, 255, out=self._scratch_i32)
-            np.copyto(self._out_u8, self._scratch_i32, casting="unsafe")
+        pixels, mask = sprite.pixels, sprite.alpha
+        opaque = mask is None and weight == 256
+        if opaque and pixels.shape == bg.shape:
+            return memoryview(pixels)
+
+        np.copyto(self._out_u8, bg)
+        height, width = pixels.shape[:2]
+        region = self._out_u8[sprite.row : sprite.row + height, sprite.col : sprite.col + width]
+        if opaque:
+            np.copyto(region, pixels)
             return memoryview(self._out_u8)
 
-        # Compact animated-frame path over static idle background (no delta_i16 stored)
-        fg = fg_frame if fg_frame is not None else full_frame
-        if fg is None:
-            return memoryview(self._idle_u8)
-        return self._blend_over(self._idle_u8, self._idle_i32, fg, alpha_mask_256, weight)
+        # The blend is convex (weights never exceed 1.0), so the result always fits in uint8.
+        diff = self._diff_i32[: pixels.size].reshape(pixels.shape)
+        np.copyto(diff, pixels)
+        diff -= region
+        if mask is None:
+            diff *= weight
+            diff += 128
+            diff >>= 8
+        else:
+            weights = self._weight_i32[: mask.size].reshape(mask.shape)
+            np.copyto(weights, mask)
+            weights += mask >> 7  # map 0..255 onto 0..256
+            weights *= weight
+            diff *= weights
+            diff += 32768
+            diff >>= 16
+        diff += region
+        np.copyto(region, diff, casting="unsafe")
+        return memoryview(self._out_u8)
 
 
 class VideoInputSource(Protocol):
@@ -299,16 +276,53 @@ class VideoInputSource(Protocol):
     def close(self) -> None: ...
 
 
-def _read_exact(stream: Any, size: int) -> bytearray | None:
+class _CaptureStalled(Exception):
+    """Raised when ffmpeg stays alive but stops delivering frames."""
+
+
+def _read_exact(stream: io.FileIO, size: int, timeout_s: float) -> bytearray | None:
+    """Read exactly `size` bytes from an unbuffered pipe, or return None at EOF.
+
+    Raises _CaptureStalled if the full amount does not arrive within `timeout_s`.
+    """
     buf = bytearray(size)
     view = memoryview(buf)
     got = 0
+    deadline = time.monotonic() + timeout_s
+    poller = select.poll()
+    poller.register(stream, select.POLLIN)
     while got < size:
+        remaining_ms = (deadline - time.monotonic()) * 1000.0
+        if remaining_ms <= 0.0 or not poller.poll(remaining_ms):
+            raise _CaptureStalled(f"no camera frame received for {timeout_s:.1f}s")
         n = stream.readinto(view[got:])
         if not n:
             return None
         got += n
     return buf
+
+
+class _StderrTail:
+    """Drains a subprocess's stderr so it can never block, remembering the last line."""
+
+    def __init__(self, stream: IO[bytes]) -> None:
+        self._last_line = ""
+        self._thread = threading.Thread(
+            target=self._drain, args=(stream,), name="honkd-ffmpeg-stderr", daemon=True
+        )
+        self._thread.start()
+
+    def _drain(self, stream: IO[bytes]) -> None:
+        with stream:
+            while line := stream.readline(4096):
+                text = line.decode("utf-8", errors="replace").strip()
+                if text:
+                    self._last_line = text
+
+    def last_line(self, timeout: float = 0.5) -> str:
+        """Return the final non-empty line, waiting briefly for the stream to end."""
+        self._thread.join(timeout)
+        return self._last_line
 
 
 class FFmpegVideoInput:
@@ -320,6 +334,7 @@ class FFmpegVideoInput:
         *,
         stale_timeout_s: float = 2.0,
         retry_interval_s: float = 2.0,
+        startup_timeout_s: float = 10.0,
     ) -> None:
         if not config.input_device:
             raise ValueError("FFmpegVideoInput requires config.input_device")
@@ -329,6 +344,7 @@ class FFmpegVideoInput:
         self._frame_size = frame_byte_size(config.width, config.height, config.pixel_format)
         self._stale_timeout_s = stale_timeout_s
         self._retry_interval_s = retry_interval_s
+        self._startup_timeout_s = startup_timeout_s
 
         self._lock = threading.Lock()
         self._latest: np.ndarray | None = None
@@ -440,6 +456,9 @@ class FFmpegVideoInput:
         while not self._stop_event.is_set():
             cmd = self._build_ffmpeg_cmd(ffmpeg_bin, relaxed_v4l2=relaxed)
             got_frame = False
+            stalled = ""
+            stderr_text = ""
+            stderr_tail: _StderrTail | None = None
             proc: subprocess.Popen[bytes] | None = None
             try:
                 proc = subprocess.Popen(
@@ -447,11 +466,13 @@ class FFmpegVideoInput:
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
+                    bufsize=0,
                     start_new_session=True,
                 )
                 with self._lock:
                     self._proc = proc
-                assert proc.stdout is not None
+                assert proc.stdout is not None and proc.stderr is not None
+                stderr_tail = _StderrTail(io.BufferedReader(proc.stderr))
                 logger.info(
                     "Started physical camera capture from %s (%dx%d@%dfps, relaxed=%s)",
                     self.device_label,
@@ -461,7 +482,8 @@ class FFmpegVideoInput:
                     relaxed,
                 )
                 while not self._stop_event.is_set():
-                    raw = _read_exact(proc.stdout, self._frame_size)
+                    timeout_s = self._stale_timeout_s if got_frame else self._startup_timeout_s
+                    raw = _read_exact(proc.stdout, self._frame_size, timeout_s)
                     if raw is None:
                         break
                     frame = np.frombuffer(raw, dtype=np.uint8).reshape(self._shape)
@@ -472,26 +494,25 @@ class FFmpegVideoInput:
                         self._frames_captured += 1
                         self._last_error = None
                     got_frame = True
+            except _CaptureStalled as exc:
+                stalled = str(exc)
+                logger.warning("Restarting stalled capture from %s: %s", self.device_label, exc)
             except OSError as exc:
                 with self._lock:
                     self._last_error = str(exc)
                 logger.warning("Failed to start camera capture for %s: %s", self.device_label, exc)
             finally:
-                stderr_text = ""
                 if proc is not None:
                     self._terminate_proc(proc)
-                    if proc.stderr is not None:
-                        try:
-                            stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
-                        except OSError:
-                            pass
-                        proc.stderr.close()
+                    if stderr_tail is not None:
+                        stderr_text = stderr_tail.last_line()
                     if proc.stdout is not None:
                         proc.stdout.close()
                 with self._lock:
                     self._proc = None
-                    if not self._stop_event.is_set() and stderr_text:
-                        self._last_error = stderr_text.splitlines()[-1]
+                    error = ": ".join(part for part in (stalled, stderr_text) if part)
+                    if not self._stop_event.is_set() and error:
+                        self._last_error = error
 
             if self._stop_event.is_set():
                 break
@@ -505,6 +526,10 @@ class FFmpegVideoInput:
                     stderr_text or "none",
                 )
                 relaxed = True
+                continue
+
+            # A stream that was delivering frames has already been down for the stale timeout.
+            if stalled and got_frame:
                 continue
 
             if not got_frame:

@@ -17,13 +17,13 @@ from unittest import mock
 import numpy as np
 from PIL import Image, ImageDraw
 
-from honk.assets import load_asset_cache
+from honk.assets import compile_image, load_asset_cache
 from honk.cli import _pick_auto_camera, main as cli_main
-from honk.config import ConfigError, load_config, parse_config_dict
+from honk.config import ConfigError, VideoConfig, load_config, parse_config_dict
 from honk.daemon import HonkDaemon
 from honk.devices import AudioInputDevice, VideoInputDevice, save_input_selections
 from honk.v4l2 import DeviceConsumerWatcher
-from honk.video import FrameCompositor, encode_rgb_frame, yuyv_to_rgb
+from honk.video import FFmpegVideoInput, FrameCompositor, encode_rgb_frame, yuyv_to_rgb
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = REPO_ROOT / "src"
@@ -142,6 +142,23 @@ fade_duration_ms = 1200
             self.assertIsNone(cleared.video.input_device)
             self.assertIsNone(cleared.audio.input_source)
 
+    def test_save_input_selections_keeps_symlink_and_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "dotfiles" / "honk.toml"
+            target.parent.mkdir()
+            target.write_text("[video]\nwidth = 640\n", encoding="utf-8")
+            target.chmod(0o600)
+            link = Path(tmp) / "config.toml"
+            link.symlink_to(Path("dotfiles") / "honk.toml")
+
+            save_input_selections(link, camera="/dev/video4")
+
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(load_config(link).video.input_device, "/dev/video4")
+            self.assertEqual(load_config(target).video.width, 640)
+            self.assertEqual([p.name for p in target.parent.iterdir()], ["honk.toml"])
+
     def test_auto_camera_prefers_color_over_ir_grey_camera(self) -> None:
         cams = [
             VideoInputDevice("/dev/video2", "IR Cam", "uvcvideo", "usb-1", None, ("GREY",)),
@@ -233,6 +250,54 @@ fade_duration_ms = 1200
                 self.assertIsNone(cfg3.audio.input_source)
 
 
+class TestCameraCaptureRecovery(unittest.TestCase):
+    def _capture(self, tmp: str, script: str, **kwargs: float) -> FFmpegVideoInput:
+        stub = Path(tmp) / "ffmpeg"
+        stub.write_text(f"#!{sys.executable}\nimport os, sys, time\n{script}", encoding="utf-8")
+        stub.chmod(0o755)
+        config = VideoConfig(input_device="lavfi:stub", width=16, height=8)
+        with mock.patch("honk.video.shutil.which", return_value=str(stub)):
+            capture = FFmpegVideoInput(config, **kwargs)
+            self.addCleanup(capture.close)
+            deadline = time.monotonic() + 5.0
+            while capture.latest_frame() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertIsNotNone(capture.latest_frame())
+        return capture
+
+    def test_noisy_stderr_does_not_block_capture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Each frame comes with 4 KB of errors, so an undrained 64 KB pipe fills after ~16.
+            capture = self._capture(
+                tmp,
+                "while True:\n"
+                "    os.write(2, b'e' * 4095 + b'\\n')\n"
+                "    os.write(1, bytes(256))\n"
+                "    time.sleep(0.005)\n",
+            )
+            deadline = time.monotonic() + 5.0
+            while capture.status()["frames_captured"] < 100 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertGreaterEqual(capture.status()["frames_captured"], 100)
+
+    def test_stalled_ffmpeg_is_restarted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Stays alive but stops after one and a half frames.
+            capture = self._capture(
+                tmp,
+                "os.write(2, b'device wedged\\n')\nos.write(1, bytes(384))\ntime.sleep(60)\n",
+                stale_timeout_s=0.2,
+                retry_interval_s=30.0,
+            )
+            deadline = time.monotonic() + 5.0
+            errors = set()
+            while capture.status()["frames_captured"] < 3 and time.monotonic() < deadline:
+                errors.add(capture.status()["error"])
+                time.sleep(0.005)
+            self.assertGreaterEqual(capture.status()["frames_captured"], 3)
+            self.assertIn("no camera frame received for 0.2s: device wedged", errors)
+
+
 class TestLiveVideoCompositingAndHotSwap(unittest.TestCase):
     def test_transparent_png_composites_over_live_yuyv_background(self) -> None:
         w, h = 64, 36
@@ -252,8 +317,7 @@ class TestLiveVideoCompositingAndHotSwap(unittest.TestCase):
                 }
             )
             cache = load_asset_cache(cfg)
-            badge = cache.assets["badge"]
-            self.assertIsNotNone(badge.alpha_mask_256)
+            badge = compile_image(cache.assets["badge"].image_key).frames[0]
 
             # Live webcam frame: solid bright green.
             live_rgb = np.zeros((h, w, 3), dtype=np.uint8)
@@ -264,14 +328,7 @@ class TestLiveVideoCompositingAndHotSwap(unittest.TestCase):
 
             # At alpha=1.0: center should be red, transparent border should show LIVE GREEN!
             f1 = bytes(
-                comp.compose(
-                    badge.full_frame,
-                    badge.delta_i16,
-                    1.0,
-                    live_bg=live_yuyv,
-                    fg_frame=badge.fg_frame,
-                    alpha_mask_256=badge.alpha_mask_256,
-                )
+                comp.compose(badge, 1.0, live_bg=live_yuyv)
             )
             rgb1 = yuyv_to_rgb(np.frombuffer(f1, dtype=np.uint8), w, h)
             center_px = rgb1[18, 32]
@@ -283,14 +340,7 @@ class TestLiveVideoCompositingAndHotSwap(unittest.TestCase):
 
             # At alpha=0.5: center blends red+green (~130, ~120), border stays full green!
             f_half = bytes(
-                comp.compose(
-                    badge.full_frame,
-                    badge.delta_i16,
-                    0.5,
-                    live_bg=live_yuyv,
-                    fg_frame=badge.fg_frame,
-                    alpha_mask_256=badge.alpha_mask_256,
-                )
+                comp.compose(badge, 0.5, live_bg=live_yuyv)
             )
             rgb_half = yuyv_to_rgb(np.frombuffer(f_half, dtype=np.uint8), w, h)
             self.assertTrue(95 <= int(rgb_half[18, 32, 0]) <= 165)

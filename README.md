@@ -222,13 +222,16 @@ Drop matching image and audio files into `~/.local/share/honk/assets/`:
 ```
 
 - Supported image extensions (priority order): `.png`, `.gif`, `.jpg`, `.jpeg`, `.webp`.
-  - **Animated `.gif` and animated `.webp`:** All frames, per-frame timings, disposal modes, transparency, and loop counts are pre-decoded and animate smoothly at 30 fps over your live webcam or idle background—including during the fade-out. Set `hold_duration_ms = "auto"` (globally or per asset) to automatically hold an animated GIF for one full loop before fading out, or set an explicit millisecond value (e.g. `hold_duration_ms = 2000`).
+  - **Animated `.gif` and animated `.webp`:** Frames, per-frame timings, disposal modes, transparency, and loop counts are pre-decoded and animate smoothly at 30 fps over your live webcam or idle background—including during the fade-out. Set `hold_duration_ms = "auto"` (globally or per asset) to automatically hold an animated GIF for one full loop before fading out, or set an explicit millisecond value (e.g. `hold_duration_ms = 2000`).
   - PNG/GIF/WebP alpha transparency is composited cleanly over your live webcam or idle background; EXIF orientation is respected for static images.
 - Supported native audio extensions: `.wav`, `.flac`, `.ogg`, `.mp3` (plus `.opus`, `.aiff`; other formats like `.m4a`/`.aac` automatically decode via `ffmpeg` when installed).
 
 #### Explicit Mapping & Per-Asset Overrides (`config.toml`)
 
 ```toml
+[daemon]
+asset_cache_mb = 512        # memory budget for decoded images (see below)
+
 [video]
 device = "/dev/video10"
 input_device = ""           # optional physical camera (e.g. "/dev/v4l/by-id/..." or "/dev/video0")
@@ -270,7 +273,11 @@ volume = 1.0
 audio_cut_on_fade = false
 ```
 
-All images are resized, composited, and converted to YUYV/RGB24 in memory on startup and on `honk reload` (or `SIGHUP`), keeping trigger latency near zero and idle CPU near 0%.
+Images are resized and converted to YUYV/RGB24 in the background after startup and `honk reload` (or `SIGHUP`), without interrupting the camera feed. This keeps trigger latency near zero and idle CPU near 0%.
+
+- Decoded images share a memory budget (`daemon.asset_cache_mb`, default 512). Once it is full, remaining images are decoded on first use and replace the least recently used ones. Such a trigger starts its image and sound together as soon as decoding finishes (typically well under 100 ms for a photo, up to several seconds for a large animation).
+- A single animation may use up to half of the budget. Longer or larger ones play at a reduced frame rate with their total duration unchanged (a warning is logged).
+- Reloading only re-reads files that changed. An image that turns out to be corrupt while decoding is moved to the errors shown by `honk list`.
 
 ### 6. Enable & Start the `systemd --user` Service
 
@@ -311,7 +318,7 @@ honk select
 ```
 
 Pick your camera and microphone by number (or `0` to disable passthrough, or press `Enter` to keep your current choice). `honk select`:
-- Saves `video.input_device` (preferring the reboot-stable `/dev/v4l/by-id/...` symlink so USB renumbering never breaks your selection) and `audio.input_source` into `~/.config/honk/config.toml`.
+- Saves `video.input_device` (preferring the reboot-stable `/dev/v4l/by-id/...` symlink so USB renumbering never breaks your selection) and `audio.input_source` into `~/.config/honk/config.toml` (a symlinked config is updated at its target, and file permissions are kept).
 - Automatically reloads a running `honkd` so the new physical camera and microphone switch **live without dropping `/dev/video10` or restarting your video call**.
 
 ### Non-Interactive Selection
@@ -334,7 +341,7 @@ honk select --camera none --mic none
 
 - **On-demand camera privacy (LED off when idle):** By default (`video.input_mode = "on-demand"`), `honkd` watches `/dev/video10` via Linux `inotify` and **only opens your physical webcam while a browser or app is actively using Honk Virtual Camera**. Once you close the browser/call, `honkd` closes the physical camera ~1 second later so your webcam indicator light turns off while keeping `/dev/video10` ready for the next call. (Set `input_mode = "always"` in `config.toml` if you prefer keeping the webcam warm continuously.)
 - **Transparent PNG overlays:** Images with transparency (such as `demo.png`) composite directly over your live webcam feed, keeping your live video visible around the graphic while it fades out.
-- **Unplug/reconnect resilience:** If a USB webcam or mic is temporarily busy or unplugged, `honkd` falls back cleanly to `idle_color`/`idle_image` without dropping `/dev/video10` and reconnects automatically.
+- **Unplug/reconnect resilience:** If a USB webcam or mic is temporarily busy or unplugged, `honkd` falls back cleanly to `idle_color`/`idle_image` without dropping `/dev/video10` and reconnects automatically. A camera that stays connected but stops delivering frames is restarted after 2 seconds.
 - **Loopback & echo safety:** `honk` prevents selecting `/dev/video10`, `honk_virtual_mic`, or `honk_audio_sink.monitor` as inputs, and runs `pw-loopback` with `node.dont-reconnect=true` so your physical microphone never echoes to your desktop speakers (only triggered sound effects are monitored locally when `audio.monitor = true`).
 
 ---
@@ -354,6 +361,8 @@ honk reload                 # Reload config.toml, assets, and physical inputs li
 honk status                 # Check daemon, /dev/video10, PipeWire, and passthrough health
 honk status --json          # Machine-readable health output
 ```
+
+`honk status` is safe to poll from a status bar: PipeWire health is checked in the background and reused for 3 seconds.
 
 Exit codes:
 - `0`: Success (and healthy for `honk status`)

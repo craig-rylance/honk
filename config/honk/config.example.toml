@@ -12,6 +12,10 @@ assets_dir = "~/.local/share/honk/assets"
 socket_path = ""
 # Log verbosity: DEBUG, INFO, WARNING, ERROR
 log_level = "INFO"
+# Memory budget (MB) for decoded images. Images are pre-loaded in the background until it is full;
+# the rest are decoded on first use, replacing the least recently used ones. A single animation may
+# use up to half of it, dropping frames if necessary.
+asset_cache_mb = 512
 
 [video]
 device = "/dev/video10"

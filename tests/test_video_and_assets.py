@@ -9,13 +9,20 @@ import struct
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
 import numpy as np
 from PIL import Image
 
-from honk.assets import load_asset_cache
+from honk.assets import (
+    CompiledImage,
+    ImageStore,
+    compile_image,
+    load_asset_cache,
+    read_image_info,
+)
 from honk.config import parse_config_dict
 from honk.video import (
     V4L2_CAP_VIDEO_CAPTURE,
@@ -27,6 +34,7 @@ from honk.video import (
     VIDIOC_S_FMT,
     VIDIOC_S_PARM,
     FrameCompositor,
+    Sprite,
     inspect_video_device,
     rgb_to_yuyv,
     yuyv_to_rgb,
@@ -100,26 +108,30 @@ class TestVideoEncodingAndCompositing(unittest.TestCase):
         bg[:, 4:] = 255
         fg = np.full((8, 8, 3), 255, dtype=np.uint8)
         fg[:, 4:] = 0
-        delta = fg.astype(np.int16) - bg.astype(np.int16)
+        sprite = Sprite(pixels=fg, alpha=None, row=0, col=0)
 
         comp = FrameCompositor(bg)
-        out_1 = np.frombuffer(comp.compose(fg, delta, 1.0), dtype=np.uint8).reshape(8, 8, 3)
+        out_1 = np.frombuffer(comp.compose(sprite, 1.0), dtype=np.uint8).reshape(8, 8, 3)
         np.testing.assert_array_equal(out_1, fg)
 
-        out_0 = np.frombuffer(comp.compose(fg, delta, 0.0), dtype=np.uint8).reshape(8, 8, 3)
+        out_0 = np.frombuffer(comp.compose(sprite, 0.0), dtype=np.uint8).reshape(8, 8, 3)
         np.testing.assert_array_equal(out_0, bg)
 
-        out_half = np.frombuffer(comp.compose(fg, delta, 0.5), dtype=np.uint8).reshape(8, 8, 3)
+        # 0.9 * 255 does not fit in int16 once scaled by the 0..256 weight.
+        out_high = np.frombuffer(comp.compose(sprite, 0.9), dtype=np.uint8).reshape(8, 8, 3)
+        self.assertTrue(np.all(np.abs(out_high[:, :4].astype(int) - 230) <= 1))
+
+        out_half = np.frombuffer(comp.compose(sprite, 0.5), dtype=np.uint8).reshape(8, 8, 3)
         self.assertTrue(np.all(np.abs(out_half.astype(int) - 128) <= 1))
 
         # Benchmark 720p YUYV composition speed (must be comfortably below 33.3 ms @ 30 fps).
         bg720 = np.full((720, 1280 * 2), 16, dtype=np.uint8)
         fg720 = np.full((720, 1280 * 2), 220, dtype=np.uint8)
-        delta720 = fg720.astype(np.int16) - bg720.astype(np.int16)
+        sprite720 = Sprite(pixels=fg720, alpha=None, row=0, col=0)
         comp720 = FrameCompositor(bg720)
         t0 = time.perf_counter()
         for i in range(1, 30):
-            _ = comp720.compose(fg720, delta720, i / 30.0)
+            _ = comp720.compose(sprite720, i / 30.0)
         avg_ms = (time.perf_counter() - t0) / 29.0 * 1000.0
         self.assertLess(avg_ms, 15.0, f"720p blend took {avg_ms:.2f} ms/frame (budget 33.3ms)")
 
@@ -185,12 +197,14 @@ class TestAssetCache(unittest.TestCase):
             self.assertIsNone(cache.assets["visual_only"].audio_path)
 
             # Verify transparent PNG center pixel was alpha-blended onto idle (10, 20, 30).
-            center = cache.assets["conv1"].full_frame[18, 32]
+            conv1 = compile_image(cache.assets["conv1"].image_key).frame_at(0.0)
+            shown = np.asarray(FrameCompositor(cache.idle_frame).compose(conv1, 1.0))
+            center = shown[18, 32]
             expected = np.array([105, 60, 40])
             self.assertTrue(np.all(np.abs(center.astype(int) - expected) <= 2), f"got {center}")
 
             # Verify letterbox margin shows idle background (10, 20, 30).
-            margin = cache.assets["conv1"].full_frame[18, 0]
+            margin = shown[18, 0]
             np.testing.assert_array_equal(margin, np.array([10, 20, 30], dtype=np.uint8))
 
     def test_animated_gif_and_webp_discovery_timing_looping_and_auto_hold(self) -> None:
@@ -260,64 +274,135 @@ class TestAssetCache(unittest.TestCase):
 
             party = cache.assets["party"]
             self.assertTrue(party.is_animated)
-            self.assertEqual(len(party.frames), 3)
-            self.assertAlmostEqual(party.animation_duration_s, 0.30, places=3)
+            self.assertEqual(party.image_info.frame_count, 3)
+            self.assertAlmostEqual(party.image_info.duration_s, 0.30, places=3)
             self.assertEqual(party.hold_duration_ms, 300)  # resolved from "auto"
             self.assertEqual(party.audio_path.name, "party.wav")
 
             # Verify frame timing + infinite wraparound
-            self.assertGreater(int(party.frame_at(0.00).fg_frame[18, 32, 0]), 200)  # frame 0 red
-            self.assertGreater(int(party.frame_at(0.12).fg_frame[18, 32, 1]), 200)  # frame 1 green
-            self.assertGreater(int(party.frame_at(0.27).fg_frame[18, 32, 2]), 200)  # frame 2 blue
-            self.assertGreater(int(party.frame_at(0.32).fg_frame[18, 32, 0]), 200)  # looped back to red!
-
-            # Verify transparent GIF border composites over live background via compact uint8 mask
             comp = FrameCompositor(cache.idle_frame)
+            party_image = compile_image(party.image_key)
+            self.assertEqual(len(party_image.frames), 3)
+
+            def shown_at(image, elapsed_s, **kwargs):
+                return np.array(comp.compose(image.frame_at(elapsed_s), 1.0, **kwargs))
+
+            self.assertGreater(int(shown_at(party_image, 0.00)[18, 32, 0]), 200)  # frame 0 red
+            self.assertGreater(int(shown_at(party_image, 0.12)[18, 32, 1]), 200)  # frame 1 green
+            self.assertGreater(int(shown_at(party_image, 0.27)[18, 32, 2]), 200)  # frame 2 blue
+            self.assertGreater(int(shown_at(party_image, 0.32)[18, 32, 0]), 200)  # looped back to red!
+
+            # Verify transparent GIF border composites over live background
             live_bg = np.full((36, 64, 3), (30, 80, 180), dtype=np.uint8)
-            f1 = party.frame_at(0.12)
-            self.assertIsNotNone(f1.alpha_mask)
-            self.assertEqual(f1.alpha_mask.dtype, np.uint8)
-            out_live = np.frombuffer(
-                comp.compose(
-                    f1.full_frame,
-                    f1.delta_i16,
-                    1.0,
-                    live_bg=live_bg,
-                    fg_frame=f1.fg_frame,
-                    alpha_mask_256=f1.alpha_mask,
-                ),
-                dtype=np.uint8,
-            ).reshape(36, 64, 3)
+            out_live = shown_at(party_image, 0.12, live_bg=live_bg)
             self.assertGreater(int(out_live[18, 32, 1]), 200)  # green center
             np.testing.assert_array_equal(out_live[2, 2], np.array([30, 80, 180], dtype=np.uint8))
 
-            # Verify compact animated path over static idle (delta_i16 is None)
-            self.assertIsNone(f1.delta_i16)
-            out_idle_half = np.frombuffer(
-                comp.compose(
-                    f1.full_frame,
-                    f1.delta_i16,
-                    0.5,
-                    fg_frame=f1.fg_frame,
-                    alpha_mask_256=f1.alpha_mask,
-                ),
-                dtype=np.uint8,
-            ).reshape(36, 64, 3)
+            # Verify half-opacity blending over static idle
+            out_idle_half = np.asarray(comp.compose(party_image.frame_at(0.12), 0.5))
             self.assertTrue(100 <= int(out_idle_half[18, 32, 1]) <= 140)
             self.assertEqual(int(out_idle_half[2, 2].sum()), 0)
 
             # Verify finite play-once GIF freezes on final frame after 1 loop + 0ms clamped to 100ms
             once = cache.assets["once"]
-            self.assertEqual(once.loop_count, 1)
-            self.assertAlmostEqual(once.animation_duration_s, 0.20, places=3)
+            once_image = compile_image(once.image_key)
+            self.assertEqual(once_image.loop_count, 1)
+            self.assertAlmostEqual(once.image_info.duration_s, 0.20, places=3)
             self.assertEqual(once.hold_duration_ms, 200)
-            self.assertGreater(int(once.frame_at(0.05).fg_frame[18, 32, 0]), 180)
-            self.assertGreater(int(once.frame_at(0.50).fg_frame[18, 32, 2]), 180)  # stays blue!
+            self.assertGreater(int(shown_at(once_image, 0.05)[18, 32, 0]), 180)
+            self.assertGreater(int(shown_at(once_image, 0.50)[18, 32, 2]), 180)  # stays blue!
 
             # Animated WebP loaded as animated; static PNG got hold_duration_ms=0 from "auto"
             self.assertTrue(cache.assets["spin"].is_animated)
+            self.assertAlmostEqual(cache.assets["spin"].image_info.duration_s, 0.24, places=3)
             self.assertFalse(cache.assets["still"].is_animated)
             self.assertEqual(cache.assets["still"].hold_duration_ms, 0)
+
+    def test_sprites_are_cropped_and_keep_yuyv_pixel_pairs_aligned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            badge = Image.new("RGBA", (64, 36), (0, 0, 0, 0))
+            badge.paste((240, 240, 240, 255), (11, 5, 20, 9))
+            badge.save(Path(tmp) / "badge.png")
+            Image.new("RGBA", (64, 36), (0, 0, 0, 0)).save(Path(tmp) / "clear.png")
+            cfg = parse_config_dict(
+                {"daemon": {"assets_dir": tmp}, "video": {"width": 64, "height": 36}}
+            )
+            cache = load_asset_cache(cfg)
+            comp = FrameCompositor(cache.idle_frame)
+
+            sprite = compile_image(cache.assets["badge"].image_key).frames[0]
+            self.assertEqual((sprite.row, sprite.col), (5, 20))  # x=11 widened to pair start x=10
+            self.assertEqual(sprite.pixels.shape, (4, 20))
+            shown = np.asarray(comp.compose(sprite, 1.0))
+            luma = shown[:, 0::2]
+            self.assertTrue(np.all(luma[5:9, 11:20] > 200))
+            luma = luma.copy()
+            luma[5:9, 11:20] = 16
+            self.assertTrue(np.all(luma == 16), "pixels outside the badge changed")
+
+            clear = compile_image(cache.assets["clear"].image_key).frames[0]
+            self.assertEqual(clear.nbytes, 0)
+            np.testing.assert_array_equal(np.asarray(comp.compose(clear, 1.0)), cache.idle_frame)
+
+    def test_animation_over_budget_drops_frames_but_keeps_duration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "long.gif"
+            frames = [Image.new("RGB", (64, 36), (i * 20, 0, 0)) for i in range(12)]
+            frames[0].save(path, save_all=True, append_images=frames[1:], duration=50, loop=0)
+            cfg = parse_config_dict(
+                {
+                    "daemon": {"assets_dir": tmp},
+                    "video": {"width": 64, "height": 36, "pixel_format": "RGB24"},
+                }
+            )
+            key = load_asset_cache(cfg).assets["long"].image_key
+            frame_bytes = 64 * 36 * 3
+            image = compile_image(replace(key, max_bytes=frame_bytes * 5))
+
+            self.assertLessEqual(image.nbytes, frame_bytes * 5)
+            self.assertEqual(len(image.frames), 3)
+            self.assertAlmostEqual(image.frame_ends_s[-1], 0.6, places=3)
+            # Each kept frame (0, 4, 8) covers the time of the frames dropped after it.
+            for elapsed_s, red in ((0.19, 0), (0.21, 80), (0.41, 160)):
+                pixel = int(image.frame_at(elapsed_s).pixels[0, 0, 0])
+                self.assertLess(abs(pixel - red), 8)
+
+    def test_image_store_evicts_least_recently_used(self) -> None:
+        def image(size: int) -> CompiledImage:
+            return CompiledImage(frames=(Sprite(np.zeros((1, size), np.uint8), None, 0, 0),))
+
+        store = ImageStore(max_bytes=100)
+        store.put("a", image(40))
+        store.put("b", image(40))
+        self.assertIsNotNone(store.get("a"))
+        store.put("c", image(40))
+        self.assertIn("a", store)
+        self.assertNotIn("b", store)
+        self.assertEqual(store.nbytes, 80)
+
+        store.retain({"c"}, max_bytes=100)
+        self.assertNotIn("a", store)
+        self.assertEqual(store.nbytes, 40)
+
+        # An image larger than the whole budget stays usable on its own.
+        store.put("huge", image(500))
+        self.assertEqual(len(store), 1)
+        self.assertIn("huge", store)
+
+    def test_reload_reuses_metadata_of_unchanged_files_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("same", "edited"):
+                Image.new("RGB", (64, 36), (200, 0, 0)).save(Path(tmp) / f"{name}.png")
+            cfg = parse_config_dict(
+                {"daemon": {"assets_dir": tmp}, "video": {"width": 64, "height": 36}}
+            )
+            before = load_asset_cache(cfg)
+            Image.new("RGB", (32, 36), (0, 200, 0)).save(Path(tmp) / "edited.png")
+            with mock.patch("honk.assets.read_image_info", wraps=read_image_info) as read:
+                after = load_asset_cache(cfg, previous=before)
+            self.assertEqual([c.args[0].name for c in read.call_args_list], ["edited.png"])
+            self.assertEqual(after.assets["same"].image_key, before.assets["same"].image_key)
+            self.assertNotEqual(after.assets["edited"].image_key, before.assets["edited"].image_key)
 
 
 if __name__ == "__main__":

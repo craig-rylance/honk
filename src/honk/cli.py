@@ -388,6 +388,9 @@ def _run_select(
     except ConfigError as exc:
         print(f"honk: {exc}", file=sys.stderr)
         return 1
+    except OSError as exc:
+        print(f"honk: cannot save {cfg_path}: {exc}", file=sys.stderr)
+        return 1
 
     final_camera = cfg.video.input_device if new_camera is _UNSET else new_camera
     final_mic = cfg.audio.input_source if new_mic is _UNSET else new_mic

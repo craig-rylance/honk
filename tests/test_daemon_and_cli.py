@@ -2,21 +2,27 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 from PIL import Image
 
+from honk.assets import compile_image, load_asset_cache
 from honk.config import parse_config_dict
 from honk.daemon import DaemonError, HonkDaemon
+from honk.protocol import send_request
 from honk.video import yuyv_to_rgb
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -479,6 +485,177 @@ curve = "linear"
                 daemon.stop()
                 thread.join(timeout=3.0)
                 self.assertFalse(thread.is_alive())
+
+
+class TestLoopResponsiveness(unittest.TestCase):
+    """Slow or failing work must neither stall the frame loop nor end the daemon."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="honk-loop-")
+        self.addCleanup(tmp.cleanup)
+        self.assets_dir = Path(tmp.name) / "assets"
+        self.assets_dir.mkdir()
+        self.sock_path = str(Path(tmp.name) / "honk.sock")
+        self.save_image("red", (240, 0, 0))
+        self.sink = RecordingFrameSink(64, 36)
+        self.audio = SpyAudioEngine()
+
+    def save_image(self, name: str, color: tuple[int, int, int]) -> None:
+        Image.new("RGB", (64, 36), color).save(self.assets_dir / f"{name}.png")
+
+    def start_daemon(self) -> HonkDaemon:
+        config = parse_config_dict(
+            {
+                "daemon": {"assets_dir": str(self.assets_dir), "socket_path": self.sock_path},
+                "video": {"device": "null", "width": 64, "height": 36},
+            }
+        )
+        # No config file, so RELOAD never reads the developer's own ~/.config/honk.
+        daemon = HonkDaemon(config, frame_sink=self.sink, audio_engine=self.audio)
+        thread = threading.Thread(target=daemon.run, daemon=True)
+        thread.start()
+
+        def _shutdown() -> None:
+            daemon.stop()
+            thread.join(timeout=3.0)
+            self.assertFalse(thread.is_alive())
+
+        self.addCleanup(_shutdown)
+        self.wait_for(lambda: os.path.exists(self.sock_path))
+        return daemon
+
+    def wait_for(self, condition) -> None:
+        deadline = time.monotonic() + 3.0
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, "timed out")
+            time.sleep(0.01)
+
+    def request(self, *args: str):
+        return send_request(self.sock_path, *args, timeout=5.0)
+
+    def request_async(self, *args: str) -> Future:
+        pool = ThreadPoolExecutor(1)
+        self.addCleanup(pool.shutdown)
+        return pool.submit(self.request, *args)
+
+    def assert_no_frame_gap(self, since: float, limit_s: float = 0.2) -> None:
+        times = [since] + [ts for ts, _ in self.sink.snapshot() if ts >= since]
+        self.assertGreater(len(times), 3)
+        self.assertLess(max(b - a for a, b in zip(times, times[1:])), limit_s)
+
+    def test_status_with_hung_pipewire_does_not_stall_frames_and_is_cached(self) -> None:
+        def slow_probe(_config):
+            time.sleep(0.6)
+            return {"ok": True}
+
+        with mock.patch("honk.daemon.check_pipewire_status", side_effect=slow_probe) as probe:
+            self.start_daemon()
+            t0 = time.monotonic()
+            pending = [self.request_async("STATUS") for _ in range(3)]
+            for future in pending:
+                ok, status = future.result()
+                self.assertTrue(ok)
+                self.assertTrue(status["audio"]["ok"])
+            self.assertTrue(self.request("STATUS")[0])
+            self.assertEqual(probe.call_count, 1)
+            self.assert_no_frame_gap(t0)
+
+    def test_reload_runs_off_loop_and_overlapping_reload_sees_new_files(self) -> None:
+        self.start_daemon()
+        self.assertTrue(self.request("LIST")[0])
+
+        def slow_load(*args, **kwargs):
+            cache = load_asset_cache(*args, **kwargs)
+            time.sleep(0.5)
+            return cache
+
+        with mock.patch("honk.daemon.load_asset_cache", side_effect=slow_load) as load:
+            t0 = time.monotonic()
+            first = self.request_async("RELOAD")
+            self.wait_for(lambda: load.call_count == 1)
+            time.sleep(0.1)
+            self.save_image("late", (0, 240, 0))
+            second = self.request_async("RELOAD")
+            self.assertTrue(self.request("PING")[0])
+            self.assertEqual(first.result()[1]["assets"], ["red"])
+            self.assertEqual(second.result()[1]["assets"], ["late", "red"])
+            self.assert_no_frame_gap(t0)
+
+    def test_uncached_trigger_waits_off_loop_and_newest_wins(self) -> None:
+        self.save_image("blue", (0, 0, 240))
+        (self.assets_dir / "red.wav").write_bytes(b"RIFF")
+        (self.assets_dir / "blue.wav").write_bytes(b"RIFF")
+        release = threading.Event()
+
+        def gated_compile(key):
+            release.wait(3.0)
+            return compile_image(key)
+
+        with mock.patch("honk.daemon.compile_image", side_effect=gated_compile):
+            self.start_daemon()
+            t0 = time.monotonic()
+            older = self.request_async("TRIGGER", "red")
+            time.sleep(0.15)
+            newer = self.request_async("TRIGGER", "blue")
+            self.assertEqual(older.result(), (True, {"asset": "red", "superseded": True}))
+            time.sleep(0.15)
+            self.assertEqual(self.audio.events, [])  # audio must wait for the image
+            self.assert_no_frame_gap(t0)
+            release.set()
+            ok, reply = newer.result()
+        self.assertTrue(ok)
+        self.assertTrue(reply["audio_started"])
+        self.assertEqual([event[2] for event in self.audio.events], ["blue.wav"])
+
+    def test_undecodable_image_is_reported_without_affecting_others(self) -> None:
+        self.save_image("broken", (1, 2, 3))
+        path = self.assets_dir / "broken.png"
+        path.write_bytes(path.read_bytes()[:60])  # valid header, truncated pixels
+        self.start_daemon()
+        self.wait_for(lambda: "broken" in self.request("LIST")[1]["errors"])
+        ok, error = self.request("TRIGGER", "broken")
+        self.assertFalse(ok)
+        self.assertIn("broken", error)
+        self.assertTrue(self.request("TRIGGER", "red")[0])
+
+    def test_unexpected_command_error_is_reported_and_daemon_survives(self) -> None:
+        self.start_daemon()
+        with (
+            mock.patch.object(self.audio, "stop", side_effect=RuntimeError("boom")),
+            self.assertLogs("honkd", "ERROR"),
+        ):
+            self.assertEqual(self.request("TRIGGER", "red"), (False, "internal error"))
+        self.assertTrue(self.request("PING")[0])
+
+    def test_lost_video_device_degrades_status_and_recovers(self) -> None:
+        lost = OSError(errno.ENODEV, "No such device")
+        with (
+            mock.patch("honk.daemon.SINK_RETRY_INTERVAL_S", 0.1),
+            mock.patch("honk.daemon.check_pipewire_status", return_value={"ok": True}),
+        ):
+            self.start_daemon()
+            with (
+                mock.patch.object(self.sink, "write_frame", side_effect=lost),
+                self.assertLogs("honkd", "ERROR"),
+            ):
+                time.sleep(0.3)
+                status = self.request("STATUS")[1]
+                self.assertFalse(status["video"]["ok"])
+                self.assertIn("No such device", status["video"]["error"])
+            self.sink.clear()
+            self.wait_for(lambda: len(self.sink.snapshot()) >= 3)
+            self.assertTrue(self.request("STATUS")[1]["video"]["ok"])
+
+    def test_socket_is_private_regardless_of_umask(self) -> None:
+        old_umask = os.umask(0)
+        try:
+            self.start_daemon()
+            self.wait_for(lambda: self.request("PING")[0])
+        finally:
+            os.umask(old_umask)
+        info = os.stat(self.sock_path)
+        self.assertTrue(stat.S_ISSOCK(info.st_mode))
+        self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
 
 
 if __name__ == "__main__":

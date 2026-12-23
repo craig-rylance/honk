@@ -228,25 +228,25 @@ class AudioEngine:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                start_new_session=True,
+                # A new group rather than a new session: the player can only join a process
+                # group that belongs to its own session.
+                process_group=0,
             )
             pgid = ff_proc.pid
-
-            def _join_pgid() -> None:
+            assert ff_proc.stdout is not None
+            with ff_proc.stdout:
                 try:
-                    os.setpgid(0, pgid)
+                    play_proc = subprocess.Popen(
+                        play_cmd,
+                        stdin=ff_proc.stdout,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        process_group=pgid,
+                    )
                 except OSError:
-                    pass
-
-            play_proc = subprocess.Popen(
-                play_cmd,
-                stdin=ff_proc.stdout,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                preexec_fn=_join_pgid,
-            )
-            if ff_proc.stdout is not None:
-                ff_proc.stdout.close()
+                    ff_proc.kill()
+                    ff_proc.wait()
+                    raise
         except OSError as exc:
             logger.error(
                 "Failed to start ffmpeg->%s (target=%s): %s",
@@ -440,21 +440,21 @@ def check_pipewire_status(config: AudioConfig) -> dict[str, Any]:
         info["error"] = "pactl not found in PATH"
         return info
 
+    # Both calls share one deadline so the reply beats the CLI's default 2 s timeout.
+    deadline = time.monotonic() + 1.5
+
+    def _list_short(kind: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [pactl, "list", kind, "short"],
+            capture_output=True,
+            text=True,
+            timeout=max(0.0, deadline - time.monotonic()),
+            check=False,
+        )
+
     try:
-        sinks = subprocess.run(
-            [pactl, "list", "sinks", "short"],
-            capture_output=True,
-            text=True,
-            timeout=1.5,
-            check=False,
-        )
-        sources = subprocess.run(
-            [pactl, "list", "sources", "short"],
-            capture_output=True,
-            text=True,
-            timeout=1.5,
-            check=False,
-        )
+        sinks = _list_short("sinks")
+        sources = _list_short("sources")
     except (OSError, subprocess.TimeoutExpired) as exc:
         info["error"] = str(exc)
         return info

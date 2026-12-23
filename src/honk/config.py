@@ -109,6 +109,7 @@ class DaemonConfig:
     socket_path: str = field(default_factory=default_socket_path)
     assets_dir: Path = field(default_factory=default_assets_dir)
     log_level: str = "INFO"
+    asset_cache_mb: int = 512
 
 
 @dataclass(frozen=True)
@@ -219,7 +220,17 @@ def parse_config_dict(data: dict[str, Any], config_path: Path | None = None) -> 
     log_level = _expect_str(raw_daemon.get("log_level", "INFO"), "daemon.log_level").upper()
     if log_level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
         raise ConfigError(f"daemon.log_level invalid: {log_level!r}")
-    daemon_cfg = DaemonConfig(socket_path=socket_path, assets_dir=assets_dir, log_level=log_level)
+    daemon_cfg = DaemonConfig(
+        socket_path=socket_path,
+        assets_dir=assets_dir,
+        log_level=log_level,
+        asset_cache_mb=_expect_int(
+            raw_daemon.get("asset_cache_mb", 512),
+            "daemon.asset_cache_mb",
+            minimum=16,
+            maximum=65536,
+        ),
+    )
 
     # [video]
     raw_video = data.get("video", {})

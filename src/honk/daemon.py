@@ -6,19 +6,33 @@ import argparse
 import errno
 import logging
 import os
+import select
 import selectors
 import signal
 import socket
 import sys
+import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
 from honk import __version__
-from honk.assets import AssetCache, AssetError, CachedAsset, load_asset_cache
+from honk.assets import (
+    AssetCache,
+    AssetError,
+    CachedAsset,
+    CompiledImage,
+    ImageKey,
+    ImageStore,
+    build_idle_frame,
+    compile_image,
+    load_asset_cache,
+)
 from honk.audio import AudioEngine, AudioPassthrough, check_pipewire_status
-from honk.config import ConfigError, HonkConfig, load_config
+from honk.config import AudioConfig, ConfigError, HonkConfig, load_config
 from honk.fade import FadeState, FadeStateMachine
 from honk.protocol import (
     MAX_LINE_BYTES,
@@ -39,7 +53,13 @@ from honk.video import (
 
 logger = logging.getLogger("honkd")
 
+_DoneCallback = Callable[[Any, Exception | None], None]
+
 CLIENT_TIMEOUT_S = 1.0
+PARKED_CLIENT_TIMEOUT_S = 120.0
+AUDIO_STATUS_TTL_S = 3.0
+SINK_RETRY_INTERVAL_S = 2.0
+MAX_CONCURRENT_LOADS = 3
 
 
 class DaemonError(RuntimeError):
@@ -51,10 +71,37 @@ class _ClientConn:
     sock: socket.socket
     accepted_at: float
     buf: bytearray = field(default_factory=bytearray)
+    parked: bool = False  # waiting for a worker thread before the reply can be sent
+
+
+@dataclass(frozen=True)
+class _Display:
+    """An asset on screen; holding its pixels keeps them alive across cache eviction."""
+
+    asset: CachedAsset
+    image: CompiledImage
+
+
+@dataclass(frozen=True)
+class _PendingTrigger:
+    asset_name: str
+    client: _ClientConn
+
+
+@dataclass(frozen=True)
+class _PreparedReload:
+    config: HonkConfig
+    cache: AssetCache
+    restart_required: bool
 
 
 class HonkDaemon:
-    """Single-process event loop driving virtual camera frames, audio triggers, and IPC."""
+    """Single-process event loop driving virtual camera frames, audio triggers, and IPC.
+
+    All state is owned by the loop thread. Slow work (asset decoding, config reloads, `pactl`)
+    runs through `_run_in_thread`, which hands its result back to a callback on the loop; clients
+    waiting for such work are parked and answered later.
+    """
 
     def __init__(
         self,
@@ -75,9 +122,10 @@ class HonkDaemon:
         self._clock = clock
         self._started_at = clock()
 
-        self.cache: AssetCache = load_asset_cache(config)
+        self.cache = AssetCache(idle_frame=build_idle_frame(config))
+        self.images = ImageStore(config.daemon.asset_cache_mb * 1024 * 1024)
         self.compositor = FrameCompositor(self.cache.idle_frame)
-        self.fade: FadeStateMachine[CachedAsset] = FadeStateMachine()
+        self.fade: FadeStateMachine[_Display] = FadeStateMachine()
         self.audio = audio_engine if audio_engine is not None else AudioEngine(config.audio)
         self._owns_audio_passthrough = audio_passthrough is None
         self.audio_passthrough: AudioPassthrough = (
@@ -100,7 +148,26 @@ class HonkDaemon:
         self._clients: dict[int, _ClientConn] = {}
         self._sig_r: int | None = None
         self._sig_w: int | None = None
+        self._wake_lock = threading.Lock()
         self._running = False
+
+        self._completed: deque[tuple[_DoneCallback, Any, Exception | None]] = deque()
+        # Requests that need the asset list, held until the first scan finishes.
+        self._assets_ready = False
+        self._awaiting_assets: list[tuple[_ClientConn, str]] = []
+        # Clients waiting on the running / next reload (None = no such reload).
+        self._reload_waiters: list[_ClientConn] | None = None
+        self._next_reload_waiters: list[_ClientConn] | None = None
+        self._audio_status: tuple[float, AudioConfig, dict[str, Any]] | None = None
+        self._status_waiters: list[_ClientConn] = []
+        self._status_probe_running = False
+        self._loading: set[ImageKey] = set()
+        self._pending_trigger: _PendingTrigger | None = None
+        self._warm_queue: deque[CachedAsset] = deque()
+        self._warming = False
+
+        self._sink_error: str | None = None
+        self._sink_retry_at = 0.0
 
         self.frames_written = 0
         self.triggers_handled = 0
@@ -122,6 +189,36 @@ class HonkDaemon:
                 os.write(self._sig_w, sig_byte)
             except OSError:
                 pass
+
+    def _run_in_thread(
+        self,
+        name: str,
+        work: Callable[[], Any],
+        done: _DoneCallback,
+    ) -> None:
+        """Run `work` on a daemon thread, then call `done(result, error)` on the loop thread."""
+
+        def _target() -> None:
+            result: Any = None
+            error: Exception | None = None
+            try:
+                result = work()
+            except Exception as exc:
+                error = exc
+            self._completed.append((done, result, error))
+            # The lock stops close() from recycling the pipe's fd number under this write.
+            with self._wake_lock:
+                self._notify_signal(b"W")
+
+        threading.Thread(target=_target, name=f"honkd-{name}", daemon=True).start()
+
+    def _run_completions(self) -> None:
+        while self._completed:
+            done, result, error = self._completed.popleft()
+            try:
+                done(result, error)
+            except Exception:
+                logger.exception("Unhandled error while completing background work")
 
     def install_signal_handlers(self) -> None:
         """Install SIGTERM, SIGINT, and SIGHUP handlers (call from main thread)."""
@@ -188,6 +285,19 @@ class HonkDaemon:
             )
             self._watcher_registered = True
 
+    def _close_consumer_watcher(self) -> None:
+        if self._consumer_watcher is None:
+            return
+        if self._watcher_registered and self._consumer_watcher.enabled:
+            try:
+                self._selector.unregister(self._consumer_watcher.fileno())
+            except Exception:
+                pass
+            self._watcher_registered = False
+        if self._owns_consumer_watcher:
+            self._consumer_watcher.close()
+            self._consumer_watcher = None
+
     def _should_capture_video_input(self, now: float) -> bool:
         if not self.config.video.input_device:
             return False
@@ -237,6 +347,23 @@ class HonkDaemon:
         self._next_frame_at = self._clock()
         # Emit an initial frame immediately so consumers see a live stream right away.
         self._write_idle_frame()
+        self._run_in_thread(
+            "asset-scan", partial(load_asset_cache, self.config), self._on_initial_scan_done
+        )
+        # Reloads requested meanwhile must queue behind the scan, or it could undo them.
+        self._reload_waiters = []
+
+    def _on_initial_scan_done(self, cache: AssetCache | None, error: Exception | None) -> None:
+        if cache is not None:
+            self.cache = cache
+        else:
+            logger.error("Initial asset scan failed: %s", error, exc_info=error)
+        self._assets_ready = True
+        self._warm_images()
+        waiting, self._awaiting_assets = self._awaiting_assets, []
+        for client, line in waiting:
+            self._answer(client, line)
+        self._finish_reload()
 
     def stop(self) -> None:
         """Request graceful termination of the run loop."""
@@ -251,16 +378,7 @@ class HonkDaemon:
         if self._owns_video_input and self.video_input is not None:
             self.video_input.close()
             self.video_input = None
-        if self._consumer_watcher is not None:
-            if self._watcher_registered and self._consumer_watcher.enabled:
-                try:
-                    self._selector.unregister(self._consumer_watcher.fileno())
-                except Exception:
-                    pass
-                self._watcher_registered = False
-            if self._owns_consumer_watcher:
-                self._consumer_watcher.close()
-                self._consumer_watcher = None
+        self._close_consumer_watcher()
         # Write a final idle frame so the virtual camera does not freeze mid-fade.
         try:
             self.sink.write_frame(memoryview(self.compositor.idle_frame))
@@ -291,9 +409,10 @@ class HonkDaemon:
                 pass
             os.close(self._sig_r)
             self._sig_r = None
-        if self._sig_w is not None:
-            os.close(self._sig_w)
-            self._sig_w = None
+        with self._wake_lock:
+            sig_w, self._sig_w = self._sig_w, None
+            if sig_w is not None:
+                os.close(sig_w)
 
         self._selector.close()
         if self._owns_sink:
@@ -325,6 +444,7 @@ class HonkDaemon:
             elif key.data == "client":
                 self._read_client(key.fd)
 
+        self._run_completions()
         self._reap_stale_clients()
         self.audio.poll()
         self.audio_passthrough.poll()
@@ -356,11 +476,7 @@ class HonkDaemon:
             if b"R" in chunk:
                 reload_requested = True
         if reload_requested and self._running:
-            ok, info = self.reload_assets()
-            if ok:
-                logger.info("Reloaded config/assets via SIGHUP: %s", info)
-            else:
-                logger.error("SIGHUP reload failed: %s", info)
+            self._request_reload(None)
 
     def _accept_clients(self) -> None:
         if self._server_sock is None:
@@ -397,18 +513,32 @@ class HonkDaemon:
                 return
 
         nl = client.buf.find(b"\n")
-        if nl != -1:
-            line = bytes(client.buf[:nl]).decode("utf-8", errors="replace")
-            response = self.handle_command(line)
-            self._send_and_close(fd, response)
-        elif not chunk:
-            # Peer closed write side without trailing newline; process if non-empty.
-            if client.buf:
-                line = bytes(client.buf).decode("utf-8", errors="replace")
-                response = self.handle_command(line)
-                self._send_and_close(fd, response)
-            else:
-                self._close_client(fd)
+        if nl == -1 and chunk:
+            return
+        # A peer may close its write side without sending a trailing newline.
+        raw = bytes(client.buf) if nl == -1 else bytes(client.buf[:nl])
+        if raw or nl != -1:
+            self._answer(client, raw.decode("utf-8", errors="replace"))
+        else:
+            self._close_client(fd)
+
+    def _answer(self, client: _ClientConn, line: str) -> None:
+        response = self.handle_command(line, client)
+        if response is not None:
+            self._reply(client, response)
+
+    def _park(self, client: _ClientConn) -> None:
+        """Keep a client connected until a worker thread allows `_reply` to answer it."""
+        if client.parked:
+            return
+        client.parked = True
+        # Clients half-close after sending, so a parked socket would always poll readable.
+        self._selector.unregister(client.sock)
+
+    def _reply(self, client: _ClientConn, data: bytes) -> None:
+        fd = client.sock.fileno()
+        if self._clients.get(fd) is client:
+            self._send_and_close(fd, data)
 
     def _send_and_close(self, fd: int, data: bytes) -> None:
         client = self._clients.get(fd)
@@ -438,21 +568,39 @@ class HonkDaemon:
         if not self._clients:
             return
         now = self._clock()
-        stale = [fd for fd, c in self._clients.items() if now - c.accepted_at > CLIENT_TIMEOUT_S]
+        stale = [
+            fd
+            for fd, c in self._clients.items()
+            if now - c.accepted_at > (PARKED_CLIENT_TIMEOUT_S if c.parked else CLIENT_TIMEOUT_S)
+        ]
         for fd in stale:
             self._close_client(fd)
 
-    def handle_command(self, line: str) -> bytes:
-        """Process a single IPC command line and return encoded response bytes."""
+    def handle_command(self, line: str, client: _ClientConn) -> bytes | None:
+        """Process a single IPC command line and return encoded response bytes.
+
+        Returns None when `client` was parked and will be answered once background work is done.
+        """
+        try:
+            return self._dispatch_command(line, client)
+        except Exception:
+            logger.exception("Unhandled error while processing command %r", line[:200])
+            return encode_err("internal error")
+
+    def _dispatch_command(self, line: str, client: _ClientConn) -> bytes | None:
         try:
             cmd, arg = parse_request(line)
         except ValueError as exc:
             return encode_err(str(exc))
 
+        if cmd in ("TRIGGER", "LIST") and not self._assets_ready:
+            self._park(client)
+            self._awaiting_assets.append((client, line))
+            return None
         if cmd == "TRIGGER":
             if not arg:
                 return encode_err("missing asset name")
-            return self._handle_trigger(arg)
+            return self._handle_trigger(_PendingTrigger(arg, client))
         if cmd == "LIST":
             return encode_ok(
                 {
@@ -462,19 +610,104 @@ class HonkDaemon:
                 }
             )
         if cmd == "RELOAD":
-            ok, payload = self.reload_assets()
-            return encode_ok(payload) if ok else encode_err(str(payload))
+            self._park(client)
+            self._request_reload(client)
+            return None
         if cmd == "STATUS":
-            return encode_ok(self.build_status())
+            return self._handle_status(client)
         if cmd == "PING":
             return encode_ok({"pong": True})
         return encode_err(f"unknown command: {cmd}")
 
-    def _handle_trigger(self, asset_name: str) -> bytes:
-        asset = self.cache.get(asset_name)
-        if asset is None:
-            return encode_err(f"unknown asset: {asset_name}")
+    def _handle_trigger(self, request: _PendingTrigger) -> bytes | None:
+        """Show an asset now, or park the request until its image has been decoded."""
+        previous, self._pending_trigger = self._pending_trigger, None
+        if previous is not None and previous is not request:
+            self._reply(
+                previous.client, encode_ok({"asset": previous.asset_name, "superseded": True})
+            )
 
+        asset = self.cache.get(request.asset_name)
+        if asset is None:
+            return encode_err(f"unknown asset: {request.asset_name}")
+        image = self.images.get(asset.image_key)
+        if image is not None:
+            return self._show_asset(asset, image)
+
+        self._park(request.client)
+        self._pending_trigger = request
+        if asset.image_key not in self._loading and len(self._loading) < MAX_CONCURRENT_LOADS:
+            self._load_image(asset.image_key, warm=False)
+        return None
+
+    def _resume_pending_trigger(self) -> None:
+        request = self._pending_trigger
+        if request is None:
+            return
+        waited_s = self._clock() - request.client.accepted_at
+        if waited_s > CLIENT_TIMEOUT_S and _peer_closed(request.client):
+            # The client gave up; a sound and image appearing much later would be a surprise.
+            logger.warning("Dropping trigger '%s': client disconnected", request.asset_name)
+            self._pending_trigger = None
+            self._close_client(request.client.sock.fileno())
+            return
+        try:
+            response = self._handle_trigger(request)
+        except Exception:
+            logger.exception("Unhandled error while triggering '%s'", request.asset_name)
+            response = encode_err("internal error")
+        if response is not None:
+            self._reply(request.client, response)
+
+    def _load_image(self, key: ImageKey, *, warm: bool) -> None:
+        self._run_in_thread(
+            "asset-load", partial(compile_image, key), partial(self._on_image_loaded, key, warm)
+        )
+        self._loading.add(key)
+
+    def _on_image_loaded(
+        self, key: ImageKey, warm: bool, image: CompiledImage | None, error: Exception | None
+    ) -> None:
+        self._loading.discard(key)
+        if warm:
+            self._warming = False
+        pending = self._pending_trigger
+        pending_asset = self.cache.get(pending.asset_name) if pending is not None else None
+        pending_waits = pending_asset is not None and pending_asset.image_key == key
+
+        if image is None:
+            logger.error("%s", error)
+            self.cache.mark_failed(key, str(error))
+            if pending is not None and pending_waits:
+                self._pending_trigger = None
+                self._reply(pending.client, encode_err(str(error)))
+        elif key in self.cache.image_keys():
+            if not warm or pending_waits or self.images.fits(image):
+                self.images.put(key, image)
+            else:
+                # Pre-loading must not evict images; smaller ones of the other kind may still fit.
+                animated = len(image.frames) > 1
+                self._warm_queue = deque(
+                    a for a in self._warm_queue if a.is_animated != animated
+                )
+        self._resume_pending_trigger()
+        self._warm_next()
+
+    def _warm_images(self) -> None:
+        """Pre-load images in the background until the cache is full (slowest to decode first)."""
+        self._warm_queue = deque(
+            sorted(self.cache.assets.values(), key=lambda a: not a.is_animated)
+        )
+        self._warm_next()
+
+    def _warm_next(self) -> None:
+        while self._warm_queue and not self._warming:
+            key = self._warm_queue.popleft().image_key
+            if key not in self.images and key not in self._loading:
+                self._load_image(key, warm=True)
+                self._warming = True
+
+    def _show_asset(self, asset: CachedAsset, image: CompiledImage) -> bytes:
         # Start/preempt audio and transition fade state atomically so frame 0 aligns with audio.
         audio_started = False
         if asset.audio_path is not None:
@@ -484,7 +717,7 @@ class HonkDaemon:
 
         now = self._clock()
         preempted = self.fade.trigger(
-            asset,
+            _Display(asset, image),
             now,
             duration_s=asset.fade_duration_ms / 1000.0,
             curve=asset.fade_curve,
@@ -494,23 +727,13 @@ class HonkDaemon:
 
         # Emit frame 0 (alpha=1.0) immediately and anchor subsequent ticks to t0.
         live_bg = self.video_input.latest_frame() if self.video_input is not None else None
-        first_frame = asset.frame_at(0.0)
-        self._write_frame(
-            self.compositor.compose(
-                first_frame.full_frame,
-                first_frame.delta_i16,
-                1.0,
-                live_bg=live_bg,
-                fg_frame=first_frame.fg_frame,
-                alpha_mask_256=first_frame.alpha_mask,
-            )
-        )
+        self._write_frame(self.compositor.compose(image.frame_at(0.0), 1.0, live_bg=live_bg))
         self._next_frame_at = now + self._frame_period
 
         logger.info(
             "Triggered asset '%s' (frames=%d, hold=%dms, fade=%dms, curve=%s, audio=%s, preempted=%s)",
             asset.name,
-            len(asset.frames) or 1,
+            len(image.frames),
             asset.hold_duration_ms,
             asset.fade_duration_ms,
             asset.fade_curve,
@@ -521,7 +744,7 @@ class HonkDaemon:
             {
                 "asset": asset.name,
                 "animated": asset.is_animated,
-                "frame_count": len(asset.frames) or 1,
+                "frame_count": asset.image_info.frame_count,
                 "hold_duration_ms": asset.hold_duration_ms,
                 "fade_duration_ms": asset.fade_duration_ms,
                 "preempted": preempted,
@@ -529,78 +752,124 @@ class HonkDaemon:
             }
         )
 
-    def reload_assets(self) -> tuple[bool, Any]:
-        """Reload config.toml (if present) and rebuild the pre-cached asset store atomically."""
+    def _request_reload(self, client: _ClientConn | None) -> None:
+        """Rebuild config and assets on a worker thread, answering `client` when applied."""
+        waiters = [client] if client is not None else []
+        if self._reload_waiters is None:
+            self._run_in_thread("reload", self._prepare_reload, self._on_reload_prepared)
+            self._reload_waiters = waiters
+        elif self._next_reload_waiters is None:
+            # Files may have changed since the running reload read them, so run once more.
+            self._next_reload_waiters = waiters
+        else:
+            self._next_reload_waiters.extend(waiters)
+
+    def _on_reload_prepared(
+        self, prepared: _PreparedReload | None, error: Exception | None
+    ) -> None:
         try:
-            if self.config.config_path is not None:
-                new_config = load_config(
-                    self.config.config_path, require_exists=self._config_explicit
-                )
-            else:
-                new_config = self.config
-
-            # Re-apply explicit CLI overrides and keep the bound socket path stable.
-            v = new_config.video
-            a = new_config.audio
-            d = new_config.daemon
-            if "device" in self._cli_overrides:
-                v = v.__class__(**{**v.__dict__, "device": self._cli_overrides["device"]})
-            if "input_device" in self._cli_overrides:
-                v = v.__class__(
-                    **{**v.__dict__, "input_device": self._cli_overrides["input_device"]}
-                )
-            if "input_source" in self._cli_overrides:
-                a = a.__class__(
-                    **{**a.__dict__, "input_source": self._cli_overrides["input_source"]}
-                )
-            d = d.__class__(
-                socket_path=self.config.daemon.socket_path,
-                assets_dir=self._cli_overrides.get("assets_dir", d.assets_dir),
-                log_level=self._cli_overrides.get("log_level", d.log_level),
-            )
-
-            restart_required = (
-                v.device != self.config.video.device
-                or v.width != self.config.video.width
-                or v.height != self.config.video.height
-                or v.pixel_format != self.config.video.pixel_format
-            )
-            if restart_required:
-                # Keep active geometry so frame sizes remain valid for the open V4L2 fd.
-                v = self.config.video.__class__(
-                    device=self.config.video.device,
-                    input_device=v.input_device,
-                    input_mode=v.input_mode,
-                    input_format=v.input_format,
-                    input_fit_mode=v.input_fit_mode,
-                    width=self.config.video.width,
-                    height=self.config.video.height,
-                    fps=v.fps,
-                    pixel_format=self.config.video.pixel_format,
-                    idle_color=v.idle_color,
-                    idle_image=v.idle_image,
-                    fit_mode=v.fit_mode,
-                )
-            new_config = HonkConfig(
-                video=v,
-                audio=a,
-                fade=new_config.fade,
-                daemon=d,
-                assets=new_config.assets,
-                config_path=new_config.config_path,
-            )
-            new_cache = load_asset_cache(new_config)
+            if prepared is None:
+                raise error or RuntimeError("reload produced no result")
+            info = self._apply_reload(prepared)
         except (ConfigError, AssetError) as exc:
-            return False, str(exc)
+            logger.error("Reload failed: %s", exc)
+            response = encode_err(str(exc))
+        except Exception:
+            logger.exception("Unhandled error during reload")
+            response = encode_err("internal error")
+        else:
+            logger.info("Reloaded config/assets: %s", info)
+            response = encode_ok(info)
+        for client in self._reload_waiters or []:
+            self._reply(client, response)
+        self._finish_reload()
 
+    def _finish_reload(self) -> None:
+        self._reload_waiters = None
+        queued, self._next_reload_waiters = self._next_reload_waiters, None
+        if queued is not None:
+            self._request_reload(None)
+            self._reload_waiters = queued
+
+    def _prepare_reload(self) -> _PreparedReload:
+        """Load config.toml (if present) and scan assets. Runs on a worker thread.
+
+        Only one reload runs at a time and only `_apply_reload` replaces the state read here.
+        """
+        if self.config.config_path is not None:
+            new_config = load_config(self.config.config_path, require_exists=self._config_explicit)
+        else:
+            new_config = self.config
+
+        # Re-apply explicit CLI overrides and keep the bound socket path stable.
+        v = new_config.video
+        a = new_config.audio
+        d = new_config.daemon
+        if "device" in self._cli_overrides:
+            v = v.__class__(**{**v.__dict__, "device": self._cli_overrides["device"]})
+        if "input_device" in self._cli_overrides:
+            v = v.__class__(
+                **{**v.__dict__, "input_device": self._cli_overrides["input_device"]}
+            )
+        if "input_source" in self._cli_overrides:
+            a = a.__class__(
+                **{**a.__dict__, "input_source": self._cli_overrides["input_source"]}
+            )
+        d = d.__class__(
+            socket_path=self.config.daemon.socket_path,
+            assets_dir=self._cli_overrides.get("assets_dir", d.assets_dir),
+            log_level=self._cli_overrides.get("log_level", d.log_level),
+            asset_cache_mb=d.asset_cache_mb,
+        )
+
+        restart_required = (
+            v.device != self.config.video.device
+            or v.width != self.config.video.width
+            or v.height != self.config.video.height
+            or v.pixel_format != self.config.video.pixel_format
+        )
+        if restart_required:
+            # Keep active geometry so frame sizes remain valid for the open V4L2 fd.
+            v = self.config.video.__class__(
+                device=self.config.video.device,
+                input_device=v.input_device,
+                input_mode=v.input_mode,
+                input_format=v.input_format,
+                input_fit_mode=v.input_fit_mode,
+                width=self.config.video.width,
+                height=self.config.video.height,
+                fps=v.fps,
+                pixel_format=self.config.video.pixel_format,
+                idle_color=v.idle_color,
+                idle_image=v.idle_image,
+                fit_mode=v.fit_mode,
+            )
+        new_config = HonkConfig(
+            video=v,
+            audio=a,
+            fade=new_config.fade,
+            daemon=d,
+            assets=new_config.assets,
+            config_path=new_config.config_path,
+        )
+        return _PreparedReload(
+            config=new_config,
+            cache=load_asset_cache(new_config, previous=self.cache),
+            restart_required=restart_required,
+        )
+
+    def _apply_reload(self, prepared: _PreparedReload) -> dict[str, Any]:
+        """Swap in a prepared reload on the loop thread."""
+        new_config, new_cache = prepared.config, prepared.cache
         prev_video = self.config.video
         self.config = new_config
         self.cache = new_cache
+        self.images.retain(new_cache.image_keys(), new_config.daemon.asset_cache_mb * 1024 * 1024)
         self.compositor.update_idle(new_cache.idle_frame)
         self.audio.update_config(new_config.audio)
         self.audio_passthrough.reconfigure(new_config.audio)
         self._frame_period = 1.0 / float(new_config.video.fps)
-        self._reload_required_restart = restart_required
+        self._reload_required_restart = prepared.restart_required
 
         if self._owns_video_input:
             input_changed = (
@@ -614,26 +883,80 @@ class HonkDaemon:
             self._sync_video_input(self._clock(), force_reopen=input_changed)
 
         if self.fade.active_asset is not None:
-            refreshed = new_cache.get(self.fade.active_asset.name)
-            if refreshed is None:
+            if new_cache.get(self.fade.active_asset.asset.name) is None:
                 self.fade.reset()
 
-        return True, {
+        self._warm_images()
+        return {
             "loaded": len(new_cache.assets),
             "assets": sorted(new_cache.assets),
             "errors": new_cache.errors,
             "input_device": new_config.video.input_device,
             "input_source": new_config.audio.input_source,
-            "restart_required": restart_required,
+            "restart_required": prepared.restart_required,
         }
 
-    def build_status(self) -> dict[str, Any]:
-        """Collect live daemon, video device, and PipeWire health status."""
+    def _handle_status(self, client: _ClientConn) -> bytes | None:
+        """Answer from a recent PipeWire probe, or park the client until a new one finishes."""
+        if self._audio_status is not None:
+            probed_at, probed_config, audio_info = self._audio_status
+            if (
+                probed_config == self.config.audio
+                and self._clock() - probed_at < AUDIO_STATUS_TTL_S
+            ):
+                return encode_ok(self.build_status(audio_info))
+        self._park(client)
+        self._start_status_probe()
+        self._status_waiters.append(client)
+        return None
+
+    def _start_status_probe(self) -> None:
+        if self._status_probe_running:
+            return
+        audio_config = self.config.audio
+        self._run_in_thread(
+            "status",
+            partial(check_pipewire_status, audio_config),
+            partial(self._on_status_probed, audio_config),
+        )
+        self._status_probe_running = True
+
+    def _on_status_probed(
+        self, audio_config: AudioConfig, info: dict[str, Any] | None, error: Exception | None
+    ) -> None:
+        self._status_probe_running = False
+        if info is not None and audio_config != self.config.audio:
+            # A reload changed the audio config while the probe was running.
+            if self._status_waiters:
+                self._start_status_probe()
+            return
+        waiters, self._status_waiters = self._status_waiters, []
+        if info is None:
+            logger.error("PipeWire status probe failed", exc_info=error)
+            response = encode_err("internal error")
+        else:
+            self._audio_status = (self._clock(), audio_config, info)
+            try:
+                response = encode_ok(self.build_status(info))
+            except Exception:
+                logger.exception("Unhandled error while building status")
+                response = encode_err("internal error")
+        for client in waiters:
+            self._reply(client, response)
+
+    def build_status(self, audio_info: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Collect live daemon, video device, and PipeWire health status.
+
+        Probes PipeWire synchronously if `audio_info` is omitted; never do that on the loop.
+        """
         if hasattr(self.sink, "inspect"):
             video_info = self.sink.inspect()
         else:
             video_info = inspect_video_device(self.config.video.device)
-        audio_info = check_pipewire_status(self.config.audio)
+        if self._sink_error is not None:
+            video_info = {**video_info, "ok": False, "error": self._sink_error}
+        if audio_info is None:
+            audio_info = check_pipewire_status(self.config.audio)
         video_in_status = self.video_input.status() if self.video_input is not None else None
         audio_pt_status = self.audio_passthrough.status()
         consumers = (
@@ -654,13 +977,15 @@ class HonkDaemon:
             "pid": os.getpid(),
             "uptime_s": round(max(0.0, self._clock() - self._started_at), 2),
             "state": self.fade.state.value,
-            "active_asset": self.fade.active_asset.name if self.fade.active_asset else None,
+            "active_asset": self.fade.active_asset.asset.name if self.fade.active_asset else None,
             "frames_written": self.frames_written,
             "triggers_handled": self.triggers_handled,
             "socket_path": self.config.daemon.socket_path,
             "config_path": str(self.config.config_path) if self.config.config_path else None,
             "assets_dir": str(self.config.daemon.assets_dir),
             "assets_loaded": len(self.cache.assets),
+            "images_cached": len(self.images),
+            "image_cache_bytes": self.images.nbytes,
             "asset_errors": self.cache.errors,
             "restart_required": self._reload_required_restart,
             "video": {
@@ -686,18 +1011,12 @@ class HonkDaemon:
 
     def _emit_tick_frame(self, now: float) -> None:
         sample = self.fade.sample(now)
-        if sample.finished_asset is not None and sample.finished_asset.audio_cut_on_fade:
+        if sample.finished_asset is not None and sample.finished_asset.asset.audio_cut_on_fade:
             self.audio.stop()
         live_bg = self.video_input.latest_frame() if self.video_input is not None else None
         if sample.state != FadeState.IDLE and sample.asset is not None:
-            cf = sample.asset.frame_at(sample.elapsed_s)
             frame = self.compositor.compose(
-                cf.full_frame,
-                cf.delta_i16,
-                sample.alpha,
-                live_bg=live_bg,
-                fg_frame=cf.fg_frame,
-                alpha_mask_256=cf.alpha_mask,
+                sample.asset.image.frame_at(sample.elapsed_s), sample.alpha, live_bg=live_bg
             )
         else:
             frame = memoryview(live_bg) if live_bg is not None else memoryview(self.compositor.idle_frame)
@@ -709,8 +1028,56 @@ class HonkDaemon:
         self._write_frame(frame)
 
     def _write_frame(self, frame: memoryview) -> None:
-        self.sink.write_frame(frame)
+        if self._sink_error is not None and not self._recover_sink():
+            return
+        try:
+            self.sink.write_frame(frame)
+        except (OSError, VideoDeviceError) as exc:
+            # e.g. ENODEV after the v4l2loopback module was reloaded
+            logger.error(
+                "Writing to %s failed: %s; retrying every %.0fs",
+                self.sink.device_label,
+                exc,
+                SINK_RETRY_INTERVAL_S,
+            )
+            self._sink_error = str(exc)
+            self._sink_retry_at = self._clock() + SINK_RETRY_INTERVAL_S
+            if self._owns_sink:
+                try:
+                    self.sink.close()
+                except OSError:
+                    pass
+            return
         self.frames_written += 1
+
+    def _recover_sink(self) -> bool:
+        """Periodically reopen a failed output device; returns True once it can be written."""
+        now = self._clock()
+        if now < self._sink_retry_at:
+            return False
+        self._sink_retry_at = now + SINK_RETRY_INTERVAL_S
+        if self._owns_sink:
+            try:
+                self.sink = open_frame_sink(self.config.video)
+            except (OSError, VideoDeviceError) as exc:
+                self._sink_error = str(exc)
+                return False
+            # A recreated device node has a new inode, which the old inotify watch cannot see.
+            if self._owns_consumer_watcher:
+                self._close_consumer_watcher()
+                self._setup_consumer_watcher()
+        logger.info("Reopened video output %s", self.sink.device_label)
+        self._sink_error = None
+        return True
+
+
+def _peer_closed(client: _ClientConn) -> bool:
+    """Return True if the peer fully closed its socket (not just its write side)."""
+    if client.sock.fileno() < 0:
+        return True
+    poller = select.poll()
+    poller.register(client.sock, 0)
+    return bool(poller.poll(0))
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:

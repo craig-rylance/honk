@@ -1,10 +1,17 @@
-"""Asset resolution, convention scanning, image pre-processing, and memory caching."""
+"""Asset resolution, convention scanning, image pre-processing, and memory caching.
+
+Scanning only reads metadata. Pixels are compiled separately (off the event loop) into sprites
+held by a byte-bounded LRU `ImageStore`.
+"""
 
 from __future__ import annotations
 
 import bisect
+import itertools
 import logging
 import os
+from collections import OrderedDict
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -19,7 +26,7 @@ from honk.config import (
     HonkConfig,
     validate_asset_name,
 )
-from honk.video import encode_alpha_mask_u8, encode_rgb_frame
+from honk.video import Sprite, encode_alpha_mask_u8, encode_rgb_frame
 
 logger = logging.getLogger(__name__)
 
@@ -37,12 +44,56 @@ class AssetError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class CachedFrame:
-    full_frame: np.ndarray | None  # pre-composited over static idle (set for static/frame 0)
-    delta_i16: np.ndarray | None  # pre-computed delta for static fast path (None for animated)
-    fg_frame: np.ndarray  # straight foreground RGB encoded in output format
-    alpha_mask: np.ndarray | None  # compact uint8 alpha mask (None if fully opaque)
+class FileSignature:
+    """Identifies one version of a file so unchanged files are not processed twice."""
+
+    path: Path
+    mtime_ns: int
+    size: int
+    inode: int
+
+
+@dataclass(frozen=True)
+class ImageKey:
+    """Everything that determines the compiled pixels of an image."""
+
+    file: FileSignature
+    width: int
+    height: int
+    pixel_format: str
+    fit_mode: str
+    max_bytes: int  # animations are thinned to stay within this
+
+
+@dataclass(frozen=True)
+class ImageInfo:
+    """Playback metadata available without compiling pixels."""
+
+    frame_count: int = 1
     duration_s: float = 0.0
+
+
+@dataclass(frozen=True)
+class CompiledImage:
+    """Sprites and playback timeline of a static (one frame) or animated image."""
+
+    frames: tuple[Sprite, ...]
+    frame_ends_s: tuple[float, ...] = (0.0,)
+    loop_count: int = 0  # 0 = infinite loop while visible; N > 0 = N total plays
+
+    @property
+    def nbytes(self) -> int:
+        return sum(frame.nbytes for frame in self.frames)
+
+    def frame_at(self, elapsed_s: float) -> Sprite:
+        """Return the sprite to render at `elapsed_s` seconds after trigger."""
+        duration_s = self.frame_ends_s[-1]
+        if len(self.frames) == 1 or duration_s <= 0.0 or elapsed_s <= 0.0:
+            return self.frames[0]
+        if self.loop_count > 0 and elapsed_s >= duration_s * self.loop_count:
+            return self.frames[-1]
+        idx = bisect.bisect_right(self.frame_ends_s, elapsed_s % duration_s)
+        return self.frames[min(idx, len(self.frames) - 1)]
 
 
 @dataclass(frozen=True)
@@ -50,43 +101,18 @@ class CachedAsset:
     name: str
     image_path: Path
     audio_path: Path | None
-    full_frame: np.ndarray  # frame 0 at alpha=1.0 over static idle
-    delta_i16: np.ndarray | None  # frame 0 static delta (None for animated assets)
-    fg_frame: np.ndarray  # frame 0 straight foreground RGB encoded in output format
-    alpha_mask_256: np.ndarray | None  # frame 0 compact uint8 alpha mask (None if opaque)
+    image_key: ImageKey
+    image_info: ImageInfo
     hold_duration_ms: int
     fade_duration_ms: int
     fade_curve: str
     volume: float
     audio_cut_on_fade: bool
     source: str  # "config" or "convention"
-    frames: tuple[CachedFrame, ...] = ()
-    frame_ends_s: tuple[float, ...] = ()
-    animation_duration_s: float = 0.0
-    loop_count: int = 0  # 0 = infinite loop while visible; N > 0 = N total plays
 
     @property
     def is_animated(self) -> bool:
-        return len(self.frames) > 1
-
-    def frame_at(self, elapsed_s: float) -> CachedFrame:
-        """Return the pre-cached frame to render at `elapsed_s` seconds after trigger."""
-        if not self.frames:
-            return CachedFrame(
-                full_frame=self.full_frame,
-                delta_i16=self.delta_i16,
-                fg_frame=self.fg_frame,
-                alpha_mask=self.alpha_mask_256,
-            )
-        if len(self.frames) == 1 or self.animation_duration_s <= 0.0 or elapsed_s <= 0.0:
-            return self.frames[0]
-        if self.loop_count > 0 and elapsed_s >= self.animation_duration_s * self.loop_count:
-            return self.frames[-1]
-        t = elapsed_s % self.animation_duration_s
-        idx = bisect.bisect_right(self.frame_ends_s, t)
-        if idx >= len(self.frames):
-            idx = len(self.frames) - 1
-        return self.frames[idx]
+        return self.image_info.frame_count > 1
 
     def to_metadata(self) -> dict[str, Any]:
         return {
@@ -94,8 +120,8 @@ class CachedAsset:
             "image": str(self.image_path),
             "audio": str(self.audio_path) if self.audio_path else None,
             "animated": self.is_animated,
-            "frame_count": len(self.frames) or 1,
-            "animation_duration_ms": int(round(self.animation_duration_s * 1000.0)),
+            "frame_count": self.image_info.frame_count,
+            "animation_duration_ms": int(round(self.image_info.duration_s * 1000.0)),
             "hold_duration_ms": self.hold_duration_ms,
             "fade_duration_ms": self.fade_duration_ms,
             "fade_curve": self.fade_curve,
@@ -107,16 +133,72 @@ class CachedAsset:
 
 @dataclass
 class AssetCache:
-    idle_rgb: np.ndarray
     idle_frame: np.ndarray
     assets: dict[str, CachedAsset] = field(default_factory=dict)
     errors: dict[str, str] = field(default_factory=dict)
+    image_infos: dict[FileSignature, ImageInfo] = field(default_factory=dict)
 
     def get(self, name: str) -> CachedAsset | None:
         return self.assets.get(name)
 
     def list_metadata(self) -> list[dict[str, Any]]:
         return [self.assets[k].to_metadata() for k in sorted(self.assets)]
+
+    def image_keys(self) -> set[ImageKey]:
+        return {asset.image_key for asset in self.assets.values()}
+
+    def mark_failed(self, key: ImageKey, reason: str) -> None:
+        """Move every asset using `key` from the loaded assets to the error list."""
+        for name in [n for n, asset in self.assets.items() if asset.image_key == key]:
+            del self.assets[name]
+            self.errors[name] = reason
+
+
+class ImageStore:
+    """Least-recently-used cache of compiled images bounded by total bytes (not thread-safe)."""
+
+    def __init__(self, max_bytes: int) -> None:
+        self.max_bytes = max_bytes
+        self.nbytes = 0
+        self._images: OrderedDict[ImageKey, CompiledImage] = OrderedDict()
+
+    def __len__(self) -> int:
+        return len(self._images)
+
+    def __contains__(self, key: ImageKey) -> bool:
+        return key in self._images
+
+    def get(self, key: ImageKey) -> CompiledImage | None:
+        image = self._images.get(key)
+        if image is not None:
+            self._images.move_to_end(key)
+        return image
+
+    def fits(self, image: CompiledImage) -> bool:
+        return self.nbytes + image.nbytes <= self.max_bytes
+
+    def put(self, key: ImageKey, image: CompiledImage) -> None:
+        """Insert `image` as most recently used, evicting older images to stay within budget."""
+        self._remove(key)
+        self._images[key] = image
+        self.nbytes += image.nbytes
+        self._evict()
+
+    def retain(self, keys: Collection[ImageKey], max_bytes: int) -> None:
+        """Drop images not in `keys` and apply a new budget."""
+        for key in [k for k in self._images if k not in keys]:
+            self._remove(key)
+        self.max_bytes = max_bytes
+        self._evict()
+
+    def _remove(self, key: ImageKey) -> None:
+        image = self._images.pop(key, None)
+        if image is not None:
+            self.nbytes -= image.nbytes
+
+    def _evict(self) -> None:
+        while self.nbytes > self.max_bytes and len(self._images) > 1:
+            self._remove(next(iter(self._images)))
 
 
 def _resolve_asset_path(raw: str, assets_dir: Path) -> Path:
@@ -126,19 +208,18 @@ def _resolve_asset_path(raw: str, assets_dir: Path) -> Path:
     return expanded
 
 
-def _fit_rgba_image(rgba: Image.Image, width: int, height: int, fit_mode: str) -> Image.Image:
+def _fit_rgba(
+    rgba: Image.Image, width: int, height: int, fit_mode: str
+) -> tuple[Image.Image, int, int]:
+    """Resize for the target canvas, returning (image, offset_x, offset_y)."""
     resample = Image.Resampling.LANCZOS
     if fit_mode == "stretch":
-        return rgba.resize((width, height), resample=resample)
+        return rgba.resize((width, height), resample=resample), 0, 0
     if fit_mode == "cover":
-        return ImageOps.fit(rgba, (width, height), method=resample)
+        return ImageOps.fit(rgba, (width, height), method=resample), 0, 0
     if fit_mode == "contain":
         fitted = ImageOps.contain(rgba, (width, height), method=resample)
-        canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-        offset_x = (width - fitted.width) // 2
-        offset_y = (height - fitted.height) // 2
-        canvas.paste(fitted, (offset_x, offset_y))
-        return canvas
+        return fitted, (width - fitted.width) // 2, (height - fitted.height) // 2
     raise AssetError(f"Unsupported fit_mode: {fit_mode!r}")
 
 
@@ -149,7 +230,10 @@ def _load_fitted_rgba(path: Path, width: int, height: int, fit_mode: str) -> Ima
             rgba = transposed.convert("RGBA")
     except Exception as exc:
         raise AssetError(f"Failed to load image {path}: {exc}") from exc
-    return _fit_rgba_image(rgba, width, height, fit_mode)
+    fitted, offset_x, offset_y = _fit_rgba(rgba, width, height, fit_mode)
+    canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    canvas.paste(fitted, (offset_x, offset_y))
+    return canvas
 
 
 def _normalize_frame_duration_s(raw_ms: Any) -> float:
@@ -162,78 +246,159 @@ def _normalize_frame_duration_s(raw_ms: Any) -> float:
     return ms / 1000.0
 
 
-def _load_fitted_frames_rgba(
-    path: Path,
-    width: int,
-    height: int,
-    fit_mode: str,
-    *,
-    max_frames: int = MAX_ANIMATION_FRAMES,
-) -> tuple[list[tuple[np.ndarray, float]], int]:
-    """Load all frames of a static or animated image as fitted RGBA arrays + durations.
+def _file_signature(path: Path) -> FileSignature:
+    st = path.stat()
+    return FileSignature(path=path, mtime_ns=st.st_mtime_ns, size=st.st_size, inode=st.st_ino)
 
-    Returns ([(rgba_array, duration_s), ...], loop_count).
-    """
+
+def _is_animation(img: Image.Image) -> bool:
+    return bool(getattr(img, "is_animated", False)) and int(getattr(img, "n_frames", 1)) > 1
+
+
+def read_image_info(path: Path) -> ImageInfo:
+    """Read playback metadata; animations are walked at native size to sum frame durations."""
     try:
         with Image.open(path) as img:
-            n_frames = int(getattr(img, "n_frames", 1))
-            is_anim = bool(getattr(img, "is_animated", False)) and n_frames > 1
-            if not is_anim:
-                transposed = ImageOps.exif_transpose(img)
-                fitted = _fit_rgba_image(transposed.convert("RGBA"), width, height, fit_mode)
-                return [(np.asarray(fitted, dtype=np.uint8), 0.0)], 0
+            if not _is_animation(img):
+                return ImageInfo()
+            frame_count = 0
+            duration_s = 0.0
+            for frame in ImageSequence.Iterator(img):
+                frame.load()  # WebP only reports a frame's duration once it is loaded
+                frame_count += 1
+                duration_s += _normalize_frame_duration_s(frame.info.get("duration"))
+            return ImageInfo(frame_count=frame_count, duration_s=duration_s)
+    except Exception as exc:
+        raise AssetError(f"Failed to load image {path}: {exc}") from exc
 
-            raw_loop = img.info.get("loop")
-            if raw_loop is None:
-                # GIFs without a Netscape loop extension play once.
-                loop_count = 1
-            else:
-                try:
-                    loop_count = max(0, int(raw_loop))
-                except (TypeError, ValueError):
-                    loop_count = 0
 
-            # Uniformly subsample extremely long animations so memory stays bounded while
-            # preserving total playback duration.
-            keep_indices: set[int] | None = None
-            if n_frames > max_frames:
-                logger.warning(
-                    "Animated image %s has %d frames; subsampling to %d frames to bound memory",
-                    path.name,
-                    n_frames,
-                    max_frames,
-                )
-                keep_indices = {
-                    min(n_frames - 1, int(round(i * (n_frames - 1) / (max_frames - 1))))
-                    for i in range(max_frames)
-                }
+def _read_loop_count(img: Image.Image) -> int:
+    raw_loop = img.info.get("loop")
+    if raw_loop is None:
+        # GIFs without a Netscape loop extension play once.
+        return 1
+    try:
+        return max(0, int(raw_loop))
+    except (TypeError, ValueError):
+        return 0
 
-            decoded: list[tuple[np.ndarray, float]] = []
-            pending_dur = 0.0
-            for idx, frame in enumerate(ImageSequence.Iterator(img)):
-                dur_s = _normalize_frame_duration_s(frame.info.get("duration"))
-                if keep_indices is not None and idx not in keep_indices:
-                    pending_dur += dur_s
-                    continue
-                fitted = _fit_rgba_image(frame.convert("RGBA"), width, height, fit_mode)
-                arr = np.asarray(fitted, dtype=np.uint8)
-                total_dur = dur_s + pending_dur
-                pending_dur = 0.0
-                if decoded and np.array_equal(decoded[-1][0], arr):
-                    prev_arr, prev_dur = decoded[-1]
-                    decoded[-1] = (prev_arr, prev_dur + total_dur)
-                else:
-                    decoded.append((arr, total_dur))
 
-            if pending_dur > 0.0 and decoded:
-                prev_arr, prev_dur = decoded[-1]
-                decoded[-1] = (prev_arr, prev_dur + pending_dur)
+def _make_sprite(rgba: Image.Image, key: ImageKey) -> Sprite:
+    """Fit an RGBA image to the canvas and encode only its visible bounding box."""
+    fitted, offset_x, offset_y = _fit_rgba(rgba, key.width, key.height, key.fit_mode)
+    left, top, right, bottom = fitted.getchannel("A").getbbox() or (0, 0, 0, 0)
+    left, right = left + offset_x, right + offset_x
+    yuyv = key.pixel_format == "YUYV"
+    if yuyv:
+        # Chroma is shared by even/odd pixel pairs, so sprites must cover whole pairs.
+        left -= left % 2
+        right += right % 2
+    region = np.asarray(
+        fitted.crop((left - offset_x, top, right - offset_x, bottom)), dtype=np.uint8
+    )
+    return Sprite(
+        pixels=encode_rgb_frame(region[:, :, :3], key.pixel_format),
+        alpha=encode_alpha_mask_u8(region[:, :, 3], key.pixel_format),
+        row=top + offset_y,
+        col=left * 2 if yuyv else left,
+    )
 
-            if not decoded:
-                raise AssetError(f"Animated image {path} produced zero frames")
-            return decoded, loop_count
-    except AssetError:
-        raise
+
+class _AnimationBuilder:
+    """Collects distinct frames, halving the frame rate whenever they exceed the byte limit."""
+
+    def __init__(self, key: ImageKey) -> None:
+        self._key = key
+        self._sprites: list[Sprite] = []
+        self._durations: list[float] = []
+        self._nbytes = 0
+        self._stride = 1
+        self._distinct_seen = 0
+        self._previous: np.ndarray | None = None
+
+    def add(self, rgba: Image.Image, duration_s: float) -> None:
+        source = np.asarray(rgba)
+        if self._previous is not None and np.array_equal(self._previous, source):
+            self.extend(duration_s)
+            return
+        self._previous = source
+        index = self._distinct_seen
+        self._distinct_seen += 1
+        if index % self._stride:
+            self.extend(duration_s)
+            return
+        sprite = _make_sprite(rgba, self._key)
+        self._sprites.append(sprite)
+        self._durations.append(duration_s)
+        self._nbytes += sprite.nbytes
+        while self._nbytes > self._key.max_bytes and len(self._sprites) > 1:
+            self._halve()
+
+    def extend(self, duration_s: float) -> None:
+        """Show the most recent frame for longer."""
+        self._durations[-1] += duration_s
+
+    def _halve(self) -> None:
+        self._sprites = self._sprites[::2]
+        self._durations = [
+            sum(self._durations[i : i + 2]) for i in range(0, len(self._durations), 2)
+        ]
+        self._nbytes = sum(sprite.nbytes for sprite in self._sprites)
+        self._stride *= 2
+
+    def build(self, loop_count: int) -> CompiledImage:
+        if self._stride > 1:
+            logger.warning(
+                "Animated image %s exceeds its %d MB cache share; keeping %d of %d frames "
+                "(raise daemon.asset_cache_mb for smoother playback)",
+                self._key.file.path.name,
+                self._key.max_bytes >> 20,
+                len(self._sprites),
+                self._distinct_seen,
+            )
+        return CompiledImage(
+            frames=tuple(self._sprites),
+            frame_ends_s=tuple(itertools.accumulate(self._durations)),
+            loop_count=loop_count,
+        )
+
+
+def _compile_animation(img: Image.Image, key: ImageKey, max_frames: int) -> CompiledImage:
+    n_frames = int(getattr(img, "n_frames", 1))
+    keep_indices: set[int] | None = None
+    if n_frames > max_frames:
+        # Uniformly subsample extremely long animations while preserving total duration.
+        logger.warning(
+            "Animated image %s has %d frames; subsampling to %d frames",
+            key.file.path.name,
+            n_frames,
+            max_frames,
+        )
+        keep_indices = {
+            int(round(i * (n_frames - 1) / (max_frames - 1))) for i in range(max_frames)
+        }
+
+    loop_count = _read_loop_count(img)
+    builder = _AnimationBuilder(key)
+    for idx, frame in enumerate(ImageSequence.Iterator(img)):
+        frame.load()
+        duration_s = _normalize_frame_duration_s(frame.info.get("duration"))
+        if keep_indices is not None and idx not in keep_indices:
+            builder.extend(duration_s)
+        else:
+            builder.add(frame.convert("RGBA"), duration_s)
+    return builder.build(loop_count)
+
+
+def compile_image(key: ImageKey, *, max_frames: int = MAX_ANIMATION_FRAMES) -> CompiledImage:
+    """Decode, fit, and encode an image. Slow: the daemon runs this on a worker thread."""
+    path = key.file.path
+    try:
+        with Image.open(path) as img:
+            if _is_animation(img):
+                return _compile_animation(img, key, max_frames)
+            rgba = ImageOps.exif_transpose(img).convert("RGBA")
+            return CompiledImage(frames=(_make_sprite(rgba, key),))
     except Exception as exc:
         raise AssetError(f"Failed to load image {path}: {exc}") from exc
 
@@ -326,20 +491,28 @@ def _discover_convention_specs(config: HonkConfig, exclude_paths: set[Path]) -> 
     return specs
 
 
-def load_asset_cache(config: HonkConfig) -> AssetCache:
-    """Pre-load, resize, encode, and validate all configured and discovered assets."""
-    idle_rgb = build_idle_rgb(config)
-    idle_frame = encode_rgb_frame(idle_rgb, config.video.pixel_format)
-    idle_i16 = idle_frame.astype(np.int16)
+def build_idle_frame(config: HonkConfig) -> np.ndarray:
+    return encode_rgb_frame(build_idle_rgb(config), config.video.pixel_format)
 
+
+def load_asset_cache(config: HonkConfig, previous: AssetCache | None = None) -> AssetCache:
+    """Resolve and validate all configured and discovered assets without compiling pixels.
+
+    Metadata of files unchanged since `previous` is reused.
+    """
+    idle_frame = build_idle_frame(config)
     assets: dict[str, CachedAsset] = {}
     errors: dict[str, str] = {}
+    known_infos = previous.image_infos if previous is not None else {}
+    image_infos: dict[FileSignature, ImageInfo] = {}
+    # Leave room for other assets next to a single large animation.
+    max_image_bytes = config.daemon.asset_cache_mb * 1024 * 1024 // 2
 
     exclude_paths: set[Path] = set()
     if config.video.idle_image:
         exclude_paths.add(Path(config.video.idle_image).resolve())
 
-    def _compile_spec(spec: AssetSpec, source: str) -> None:
+    def _resolve_spec(spec: AssetSpec, source: str) -> None:
         try:
             validate_asset_name(spec.name)
         except ConfigError as exc:
@@ -377,76 +550,38 @@ def load_asset_cache(config: HonkConfig) -> AssetCache:
                 config.daemon.assets_dir, spec.name, AUDIO_EXTENSIONS
             )
 
-        fit_mode = spec.fit_mode or config.video.fit_mode
         try:
-            rgba_frames, loop_count = _load_fitted_frames_rgba(
-                image_path, config.video.width, config.video.height, fit_mode
-            )
-            is_animated = len(rgba_frames) > 1
-            compiled_frames: list[CachedFrame] = []
-            frame_ends: list[float] = []
-            cumulative_s = 0.0
-
-            for idx, (rgba_arr, dur_s) in enumerate(rgba_frames):
-                alpha_mask = encode_alpha_mask_u8(rgba_arr[:, :, 3], config.video.pixel_format)
-                if not is_animated or idx == 0:
-                    full_rgb = _composite_rgba_over_rgb(rgba_arr, idle_rgb)
-                    full_frame = encode_rgb_frame(full_rgb, config.video.pixel_format)
-                else:
-                    full_frame = None
-
-                if alpha_mask is None and full_frame is not None:
-                    fg_frame = full_frame
-                else:
-                    fg_frame = encode_rgb_frame(
-                        np.ascontiguousarray(rgba_arr[:, :, :3]), config.video.pixel_format
-                    )
-
-                delta_i16 = (
-                    np.ascontiguousarray(full_frame.astype(np.int16) - idle_i16)
-                    if (not is_animated and full_frame is not None)
-                    else None
-                )
-                compiled_frames.append(
-                    CachedFrame(
-                        full_frame=full_frame,
-                        delta_i16=delta_i16,
-                        fg_frame=fg_frame,
-                        alpha_mask=alpha_mask,
-                        duration_s=dur_s,
-                    )
-                )
-                if is_animated:
-                    cumulative_s += dur_s
-                    frame_ends.append(cumulative_s)
-        except AssetError as exc:
-            logger.error("Failed to pre-cache asset '%s': %s", spec.name, exc)
+            signature = _file_signature(image_path)
+            info = known_infos.get(signature) or read_image_info(image_path)
+        except (AssetError, OSError) as exc:
+            logger.error("Failed to read asset '%s': %s", spec.name, exc)
             errors[spec.name] = str(exc)
             return
+        image_infos[signature] = info
 
-        anim_duration_s = cumulative_s if is_animated else 0.0
         raw_hold = (
             spec.hold_duration_ms
             if spec.hold_duration_ms is not None
             else config.fade.hold_duration_ms
         )
         if raw_hold == "auto":
-            resolved_hold_ms = (
-                min(60000, int(round(anim_duration_s * 1000.0))) if is_animated else 0
-            )
+            resolved_hold_ms = min(60000, int(round(info.duration_s * 1000.0)))
         else:
             resolved_hold_ms = int(raw_hold)
 
-        first = compiled_frames[0]
-        assert first.full_frame is not None
         assets[spec.name] = CachedAsset(
             name=spec.name,
             image_path=image_path,
             audio_path=audio_path,
-            full_frame=first.full_frame,
-            delta_i16=first.delta_i16,
-            fg_frame=first.fg_frame,
-            alpha_mask_256=first.alpha_mask,
+            image_key=ImageKey(
+                file=signature,
+                width=config.video.width,
+                height=config.video.height,
+                pixel_format=config.video.pixel_format,
+                fit_mode=spec.fit_mode or config.video.fit_mode,
+                max_bytes=max_image_bytes,
+            ),
+            image_info=info,
             hold_duration_ms=resolved_hold_ms,
             fade_duration_ms=(
                 spec.fade_duration_ms
@@ -463,22 +598,23 @@ def load_asset_cache(config: HonkConfig) -> AssetCache:
                 else config.fade.audio_cut_on_fade
             ),
             source=source,
-            frames=tuple(compiled_frames),
-            frame_ends_s=tuple(frame_ends),
-            animation_duration_s=anim_duration_s,
-            loop_count=loop_count if is_animated else 0,
         )
 
     for spec in config.assets.values():
-        _compile_spec(spec, "config")
+        _resolve_spec(spec, "config")
 
     for spec in _discover_convention_specs(config, exclude_paths):
-        _compile_spec(spec, "convention")
+        _resolve_spec(spec, "convention")
 
     logger.info(
-        "Cached %d asset(s) (%d error(s)) from %s",
+        "Found %d asset(s) (%d error(s)) in %s",
         len(assets),
         len(errors),
         config.daemon.assets_dir,
     )
-    return AssetCache(idle_rgb=idle_rgb, idle_frame=idle_frame, assets=assets, errors=errors)
+    return AssetCache(
+        idle_frame=idle_frame,
+        assets=assets,
+        errors=errors,
+        image_infos=image_infos,
+    )

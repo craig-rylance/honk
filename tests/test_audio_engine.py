@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from honk.audio import AudioEngine
 from honk.config import AudioConfig
@@ -125,6 +126,28 @@ sleep 10
                 self.assertIn("node.dont-reconnect = true", lines[0])
             finally:
                 engine.stop()
+
+    def test_ffmpeg_pipeline_player_shares_process_group_and_stops(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="honk-aud-ff-") as tmp:
+            tmp_path = Path(tmp)
+            for name in ("ffmpeg", "player"):
+                stub = tmp_path / name
+                stub.write_text("#!/bin/sh\nexec sleep 10\n", encoding="utf-8")
+                stub.chmod(0o755)
+            clip = tmp_path / "clip.m4a"
+            clip.write_bytes(b"x")
+
+            engine = AudioEngine(AudioConfig(player=str(tmp_path / "player"), monitor=False))
+            with mock.patch.dict(os.environ, {"PATH": f"{tmp}:{os.environ['PATH']}"}):
+                self.assertTrue(engine.play(clip))
+            try:
+                decoder, player = engine._active[0].procs
+                self.assertEqual(os.getpgid(player.pid), decoder.pid)
+                self.assertNotEqual(os.getpgid(player.pid), os.getpgid(0))
+            finally:
+                engine.stop()
+            self.assertIsNotNone(decoder.poll())
+            self.assertIsNotNone(player.poll())
 
 
 if __name__ == "__main__":

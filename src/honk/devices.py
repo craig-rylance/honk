@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -331,6 +332,8 @@ def save_input_selections(
 ) -> Path:
     """Persist selected physical camera and/or microphone into config.toml atomically.
 
+    A symlinked config is updated at its target, and existing file permissions are kept.
+
     Pass `None` to clear a selection (disable passthrough), or omit to leave unchanged.
     """
     from honk.config import ConfigError, parse_config_dict
@@ -359,11 +362,21 @@ def save_input_selections(
     except (tomllib.TOMLDecodeError, ConfigError) as exc:
         raise ConfigError(f"Refusing to write invalid config to {config_path}: {exc}") from exc
 
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = config_path.with_name(f".{config_path.name}.tmp.{os.getpid()}")
+    target = config_path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
+    tmp_path = target.with_name(f".{target.name}.tmp.{os.getpid()}")
     try:
-        tmp_path.write_text(updated_text, encoding="utf-8")
-        os.replace(tmp_path, config_path)
+        fd = os.open(
+            tmp_path,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+            0o666 if mode is None else 0o600,
+        )
+        with open(fd, "w", encoding="utf-8") as fh:
+            if mode is not None:
+                os.fchmod(fd, mode)
+            fh.write(updated_text)
+        os.replace(tmp_path, target)
     finally:
         if tmp_path.exists():
             try:
