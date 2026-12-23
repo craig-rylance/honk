@@ -8,7 +8,8 @@ import socket
 from typing import Any
 
 DEFAULT_SOCKET_NAME = "honk.sock"
-MAX_LINE_BYTES = 65536
+MAX_LINE_BYTES = 65536  # requests
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # LIST replies grow with the number of assets
 
 
 def default_socket_path() -> str:
@@ -88,7 +89,7 @@ def _recv_line(sock: socket.socket) -> str:
     chunks: list[bytes] = []
     total = 0
     while True:
-        chunk = sock.recv(4096)
+        chunk = sock.recv(65536)
         if not chunk:
             break
         nl = chunk.find(b"\n")
@@ -97,7 +98,7 @@ def _recv_line(sock: socket.socket) -> str:
             break
         chunks.append(chunk)
         total += len(chunk)
-        if total > MAX_LINE_BYTES:
+        if total > MAX_RESPONSE_BYTES:
             raise ValueError("IPC response exceeded maximum line size")
     return b"".join(chunks).decode("utf-8", errors="replace")
 

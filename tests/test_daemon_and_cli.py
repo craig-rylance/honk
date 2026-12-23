@@ -22,7 +22,7 @@ from PIL import Image
 from honk.assets import compile_image, load_asset_cache
 from honk.config import parse_config_dict
 from honk.daemon import DaemonError, HonkDaemon
-from honk.protocol import send_request
+from honk.protocol import MAX_LINE_BYTES, send_request
 from honk.video import yuyv_to_rgb
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -617,6 +617,17 @@ class TestLoopResponsiveness(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("broken", error)
         self.assertTrue(self.request("TRIGGER", "red")[0])
+
+    def test_list_reply_larger_than_request_limit(self) -> None:
+        source = self.assets_dir / "red.png"
+        names = [f"asset-{i:03}-{'x' * 80}" for i in range(300)]
+        for name in names:
+            (self.assets_dir / f"{name}.png").hardlink_to(source)
+        self.start_daemon()
+        rc, out, err, _ = _run_cli(self.sock_path, "list", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertGreater(len(out), MAX_LINE_BYTES)
+        self.assertEqual([a["name"] for a in json.loads(out)["data"]["assets"]], [*names, "red"])
 
     def test_unexpected_command_error_is_reported_and_daemon_survives(self) -> None:
         self.start_daemon()

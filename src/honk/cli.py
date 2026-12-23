@@ -621,6 +621,9 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as exc:
         print(f"honk: IPC error on {socket_path}: {exc}", file=sys.stderr)
         return 1
+    except ValueError as exc:
+        print(f"honk: {exc}", file=sys.stderr)
+        return 1
 
     if not ok:
         if as_json:
